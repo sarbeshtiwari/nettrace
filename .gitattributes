@@ -1,0 +1,7 @@
+# Normalize to LF in the repository. The project is developed on Windows but built and
+# tested in Linux containers, so committed shell scripts and Dockerfiles must not carry
+# CRLF endings.
+* text=auto eol=lf
+
+*.png binary
+*.parquet binary

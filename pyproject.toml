@@ -1,0 +1,92 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "nettrace"
+version = "0.1.0"
+description = "Agentic network-incident investigator over simulated telecom network data"
+readme = "README.md"
+requires-python = ">=3.12"
+authors = [{ name = "sarbeshtiwari", email = "sarbeshtiwari39@gmail.com" }]
+
+# Dependencies are added milestone by milestone rather than all upfront, so that every
+# entry here is actually imported by code that exists. LangGraph, the Anthropic SDK and
+# OpenTelemetry land in milestones 3 and 4.
+dependencies = [
+    "fastapi~=0.115.0",
+    "uvicorn[standard]~=0.32.0",
+    "pydantic~=2.9.0",
+    "pydantic-settings~=2.6.0",
+    "sqlalchemy[asyncio]~=2.0.36",
+    "asyncpg~=0.30.0",
+    "alembic~=1.14.0",
+    "networkx~=3.4.0",
+    "pandas~=2.2.0",
+    "pyarrow~=18.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest~=8.3.0",
+    "pytest-asyncio~=0.24.0",
+    "hypothesis~=6.119.0",
+    "httpx~=0.27.0",
+    "ruff~=0.7.0",
+    "mypy~=1.13.0",
+    "pandas-stubs~=2.2.0",
+    "networkx-stubs~=0.0.1",
+]
+
+[project.scripts]
+nettrace-incident = "nettrace.simulator.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["nettrace"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["nettrace", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "E",    # pycodestyle errors
+    "W",    # pycodestyle warnings
+    "F",    # pyflakes
+    "I",    # import sorting
+    "N",    # pep8-naming
+    "UP",   # pyupgrade
+    "B",    # bugbear
+    "C4",   # comprehensions
+    "SIM",  # simplify
+    "RUF",  # ruff-specific
+    "PTH",  # prefer pathlib
+    "ASYNC",
+]
+# BLE001/broad-except is deliberately NOT suppressed anywhere: the project forbids silently
+# swallowing exceptions, so broad handlers must be justified at the call site.
+
+[tool.ruff.lint.isort]
+# nettrace is installed in editable mode, so ruff would otherwise classify it as a
+# third-party package and merge it into the wrong import block.
+known-first-party = ["nettrace"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unreachable = true
+disallow_any_generics = true
+plugins = ["pydantic.mypy"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+filterwarnings = ["error"]
+markers = [
+    "requires_db: test needs a live PostgreSQL instance",
+]
