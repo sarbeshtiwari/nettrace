@@ -1,0 +1,21 @@
+# Prometheus scrape configuration.
+#
+# The /metrics endpoint on the API is implemented in milestone 4. The scrape job is
+# configured now so the stack is complete; until then Prometheus reports this target as
+# down, which is accurate rather than misleading.
+
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  external_labels:
+    service: nettrace
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  - job_name: nettrace-api
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["api:8000"]

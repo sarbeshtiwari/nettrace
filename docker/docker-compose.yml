@@ -1,0 +1,121 @@
+# NetTrace local stack.
+#
+# Run from the repository root:  docker compose -f docker/docker-compose.yml up -d
+#
+# The API and worker wait for Postgres to pass its health check rather than merely to
+# start, because a container that races the database just crash-loops until it happens to
+# win. Jaeger, Prometheus and Grafana are wired up now and exercised in milestone 4.
+
+name: nettrace
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-nettrace}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-nettrace}
+      POSTGRES_DB: ${POSTGRES_DB:-nettrace}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-nettrace} -d ${POSTGRES_DB:-nettrace}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+
+  api:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    environment:
+      DATABASE_URL: postgresql+asyncpg://nettrace:nettrace@postgres:5432/nettrace
+      ALEMBIC_DATABASE_URL: postgresql+psycopg2://nettrace:nettrace@postgres:5432/nettrace
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LLM_PROVIDER: ${LLM_PROVIDER:-fake}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4317
+      OTEL_SERVICE_NAME: nettrace-api
+    ports:
+      - "8000:8000"
+    volumes:
+      # Generated incidents are mounted rather than baked in, so an incident created on the
+      # host is readable by the containers without a rebuild.
+      - ../nettrace/simulator/data:/app/nettrace/simulator/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8000/healthz || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    command: ["python", "-m", "nettrace.runtime.worker"]
+    environment:
+      DATABASE_URL: postgresql+asyncpg://nettrace:nettrace@postgres:5432/nettrace
+      ALEMBIC_DATABASE_URL: postgresql+psycopg2://nettrace:nettrace@postgres:5432/nettrace
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LLM_PROVIDER: ${LLM_PROVIDER:-fake}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4317
+      OTEL_SERVICE_NAME: nettrace-worker
+    volumes:
+      - ../nettrace/simulator/data:/app/nettrace/simulator/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.76.0
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    ports:
+      - "16686:16686"  # UI
+      - "4317:4317"    # OTLP gRPC
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=7d
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    depends_on:
+      - api
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:13.3.3
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-admin}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    depends_on:
+      - prometheus
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  prometheus_data:
+  grafana_data:

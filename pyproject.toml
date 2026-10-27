@@ -28,6 +28,9 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
+    # Alembic's migration runner is synchronous, so applying migrations - locally or in CI
+    # - needs a sync driver alongside the asyncpg one the application uses.
+    "psycopg2-binary~=2.9.10",
     "pytest~=8.3.0",
     "pytest-asyncio~=0.24.0",
     "hypothesis~=6.119.0",
@@ -63,9 +66,11 @@ select = [
     "RUF",  # ruff-specific
     "PTH",  # prefer pathlib
     "ASYNC",
+    # Blind `except Exception` is flagged rather than tolerated: the project forbids
+    # silently swallowing exceptions, so every broad handler has to be justified with an
+    # explicit noqa at the call site.
+    "BLE",
 ]
-# BLE001/broad-except is deliberately NOT suppressed anywhere: the project forbids silently
-# swallowing exceptions, so broad handlers must be justified at the call site.
 
 [tool.ruff.lint.isort]
 # nettrace is installed in editable mode, so ruff would otherwise classify it as a
@@ -86,7 +91,15 @@ plugins = ["pydantic.mypy"]
 testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
-filterwarnings = ["error"]
+filterwarnings = [
+    # Warnings are errors by default: a DeprecationWarning in our own code is a bug to fix
+    # now rather than a breakage to discover on the next dependency bump.
+    "error",
+    # Starlette's TestClient imports a deprecated anyio alias at module scope. Upstream
+    # issue with no local workaround; ignored by exact message so every other
+    # DeprecationWarning still fails the suite.
+    "ignore:The anyio.abc.BlockingPortal alias is deprecated:DeprecationWarning",
+]
 markers = [
     "requires_db: test needs a live PostgreSQL instance",
 ]
