@@ -1,0 +1,131 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  # A new push supersedes an in-flight run on the same ref; there is no value in finishing
+  # a build for code that has already been replaced.
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.12"
+  # Matches the venv defaults in nettrace.config, so no .env file is needed in CI.
+  DATABASE_URL: postgresql+asyncpg://nettrace:nettrace@localhost:5432/nettrace
+  ALEMBIC_DATABASE_URL: postgresql+psycopg2://nettrace:nettrace@localhost:5432/nettrace
+  LLM_PROVIDER: fake
+
+jobs:
+  quality:
+    name: Lint, types and tests
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: nettrace
+          POSTGRES_PASSWORD: nettrace
+          POSTGRES_DB: nettrace
+        ports:
+          - 5432:5432
+        # The job must not start querying before the server accepts connections, or the
+        # database-backed tests fail on a race rather than on a defect.
+        options: >-
+          --health-cmd "pg_isready -U nettrace -d nettrace"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: Ruff lint
+        run: ruff check nettrace tests
+
+      - name: Ruff format check
+        run: ruff format --check nettrace tests
+
+      - name: mypy
+        run: mypy nettrace
+
+      - name: Apply migrations
+        run: alembic upgrade head
+
+      - name: Verify migrations round-trip
+        # A downgrade path that was never executed is a downgrade path that does not work.
+        run: |
+          alembic downgrade base
+          alembic upgrade head
+
+      - name: Tests
+        run: pytest -q
+
+  simulator:
+    name: Simulator determinism
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: Generate every scenario twice and compare
+        # The test suite asserts determinism in process. This repeats the check across two
+        # separate interpreter runs, which is what catches determinism bugs that depend on
+        # process state - hash randomisation being the classic one.
+        run: |
+          set -euo pipefail
+          for scenario in bad_config_push link_flapping site_power_failure \
+                          capacity_overload expired_certificate noise_only; do
+            python -m nettrace.simulator.cli generate --scenario "$scenario" --seed 42 --root run_a
+            python -m nettrace.simulator.cli generate --scenario "$scenario" --seed 42 --root run_b
+            for file in alarms.jsonl logs.jsonl config_changes.jsonl topology.json truth.json; do
+              if ! cmp -s "run_a/${scenario}-42/${file}" "run_b/${scenario}-42/${file}"; then
+                echo "::error::${scenario}/${file} differs between runs with the same seed"
+                exit 1
+              fi
+            done
+            echo "ok: ${scenario}"
+          done
+
+  docker:
+    name: Docker image builds
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          tags: nettrace:ci
+
+      - name: Validate compose configuration
+        run: docker compose -f docker/docker-compose.yml config --quiet
