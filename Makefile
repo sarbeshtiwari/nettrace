@@ -55,6 +55,32 @@ incident: ## Generate one incident: make incident SCENARIO=<name> SEED=<n>
 scenarios: ## List available scenarios
 	$(PY) -m nettrace.simulator.cli list
 
+# --- context fabric -------------------------------------------------------
+context-demo: ## Build a worked investigation and walk its version history
+	$(PY) -m nettrace.context.cli demo
+
+context-show: ## Print a context: make context-show ID=<investigation> [V=<version>]
+	@test -n "$(ID)" || { echo "ID is required"; exit 2; }
+	$(PY) -m nettrace.context.cli show --investigation $(ID) $(if $(V),--version $(V),)
+
+context-history: ## List the version history: make context-history ID=<investigation>
+	@test -n "$(ID)" || { echo "ID is required"; exit 2; }
+	$(PY) -m nettrace.context.cli history --investigation $(ID)
+
+context-patch: ## Print one patch: make context-patch ID=<investigation> V=<version>
+	@test -n "$(ID)" || { echo "ID is required"; exit 2; }
+	@test -n "$(V)" || { echo "V is required"; exit 2; }
+	$(PY) -m nettrace.context.cli patch --investigation $(ID) --version $(V)
+
+context-diff: ## Diff two versions: make context-diff ID=<investigation> FROM=A TO=B
+	@test -n "$(ID)" || { echo "ID is required"; exit 2; }
+	$(PY) -m nettrace.context.cli diff --investigation $(ID) --from $(FROM) --to $(TO)
+
+context-handoff: ## Preview a handoff: make context-handoff ID=<investigation> ENTITY=<entity>
+	@test -n "$(ID)" || { echo "ID is required"; exit 2; }
+	@test -n "$(ENTITY)" || { echo "ENTITY is required"; exit 2; }
+	$(PY) -m nettrace.context.cli handoff --investigation $(ID) --entity $(ENTITY)
+
 # --- infrastructure -------------------------------------------------------
 up: ## Start the full stack
 	$(COMPOSE) up -d --build
