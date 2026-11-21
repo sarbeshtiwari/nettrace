@@ -11,15 +11,15 @@ every conclusion traces back to evidence.
 
 ## Project status
 
-NetTrace is built milestone by milestone. **Milestone 1 is complete; milestones 2–5 have
-not been started.** This README documents what exists and marks what does not, because a
-README that describes planned features in the present tense is a bug report waiting to
-happen.
+NetTrace is built milestone by milestone. **Milestones 1 and 2 are complete; milestones
+3-5 have not been started.** This README documents what exists and marks what does not,
+because a README that describes planned features in the present tense is a bug report
+waiting to happen.
 
 | # | Milestone | Status |
 |---|---|---|
 | 1 | Project skeleton and network simulator | **Complete** |
-| 2 | Versioned investigation context fabric | Not started |
+| 2 | Versioned investigation context fabric | **Complete** |
 | 3 | Agents, worker and API | Not started |
 | 4 | Reliability and observability | Not started |
 | 5 | Context quality evaluation | Not started |
@@ -28,12 +28,16 @@ What that means concretely today:
 
 - The simulator, topology, six fault scenarios, noise injection and the async tool layer
   **work and are tested**.
+- The context fabric **works**: evidence normalization, versioned patches, optimistic
+  concurrency, replay, diffing, handoff views and compaction, all against real PostgreSQL.
+  `make context-demo` walks a complete worked investigation.
 - Postgres, Alembic, Docker Compose, Jaeger, Prometheus and Grafana **start and are
   wired up**; the API currently serves only `/healthz`.
 - The worker container **is a labelled placeholder**. It connects to Postgres and
   heartbeats; the job queue arrives in milestone 3.
-- There are **no agents, no LLM calls, no context fabric, no evaluation numbers yet**.
-  Sections below describing those are marked as design intent, not shipped behaviour.
+- There are **no agents, no LLM calls and no evaluation numbers yet**. Nothing writes
+  patches except the demo and the tests. Sections below describing agent behaviour are
+  marked as design intent, not shipped behaviour.
 
 ---
 
@@ -50,6 +54,9 @@ make incident SCENARIO=bad_config_push SEED=42
 make up
 make migrate
 curl localhost:8000/healthz
+
+# 4. Walk a worked investigation through the context fabric
+make context-demo
 ```
 
 Step 2 produces, verbatim:
@@ -67,6 +74,19 @@ Step 3 returns:
 
 ```json
 {"status":"ok","database":"up","detail":null}
+```
+
+Step 4 builds a four-agent investigation, rejects a deliberately stale patch, and prints
+the version history:
+
+```text
+stale patch rejected as expected: patch expects parent version 1 but the head is 3; rebase and retry
+
+v0    parent=-    system               genesis snapshot
+v1    parent=0    triage               +1 evidence, +1 questions, +1 scope, status=investigating
+v2    parent=1    config_analyst       +1 evidence, +1 hypotheses
+v3    parent=2    kpi_analyst          +1 evidence
+v4    parent=3    hypothesis_ranker    ~1 rescored, -1 questions, status=ranking
 ```
 
 ### What the incident actually contains
@@ -153,8 +173,8 @@ diff -r /tmp/run1 nettrace/simulator/data/incidents/bad_config_push-42 && echo "
                     └──────────────┘
 ```
 
-Of this, **the simulator and tool layers exist today**. Everything from the context fabric
-upwards is milestone 2 and beyond.
+Of this, **the simulator, tool and context-fabric layers exist today**. LangGraph, the
+worker's job queue and the investigation API are milestone 3.
 
 ## Technology stack
 
@@ -290,6 +310,69 @@ harness, never by an agent.
 
 ---
 
+## The context fabric
+
+One investigation has exactly one context. Agents never construct or replace it.
+
+### What a context holds
+
+| Field | Purpose |
+|---|---|
+| `evidence` | Observations, keyed by identifier so duplicates merge |
+| `archived_evidence` | Compacted evidence: out of handoffs, still traceable |
+| `hypotheses` | Candidate explanations with supporting and contradicting evidence |
+| `open_questions` / `closed_questions` | What the investigation knows it does not know |
+| `scope_entities` | Entities under investigation; triage sets it, analysts widen it |
+| `remaining_token_budget` | Decremented by each patch |
+| `status`, `round_number` | Lifecycle, capped at three rounds in milestone 3 |
+
+### Evidence identifiers are stable by construction
+
+An identifier is `sha1(source | key | window_start | window_end)`, so the *same observation*
+normalized twice produces the same identifier and merges. Without that, every count resting
+on evidence — supporting evidence, recall, precision — is inflated by however many agents
+happened to read the same record.
+
+For an alarm the window is the moment it was **raised**, deliberately excluding `cleared_at`.
+A flapping link's alarm gets normalized while standing and again once it clears; if the clear
+time were part of the identity, one alarm would become two pieces of evidence. For a KPI
+finding the window *is* part of what it asserts, so it is included.
+
+When the same observation arrives twice, the more confident reading wins and ties keep the
+record already present. Patches apply in version order, so "which arrived first" is a fixed
+fact rather than a race.
+
+### Normalization is Python, not model work
+
+Coercing a timestamp to UTC, resolving `BLR-0142` to `cell:BLR-0142`, assigning a
+source-reliability confidence — all rule-following tasks with one right answer. The source
+reliability ordering is explicit and testable:
+
+```text
+topology 0.99 > config_change 0.95 > alarm 0.90 > kpi 0.85 > log 0.75
+```
+
+A configuration change's confidence reflects only that the audit trail is reliable — that the
+change really was applied then. Whether it *caused* the incident is a scoring question, where
+temporal correlation and topology can be weighed and audited. Folding that judgement into the
+evidence confidence would bury it.
+
+### Inspecting a context
+
+```bash
+make context-demo                                   # build a worked investigation
+make context-history ID=<investigation>              # the version history
+make context-show    ID=<investigation> V=2          # the context as it was at version 2
+make context-patch   ID=<investigation> V=2          # the patch that produced version 2
+make context-diff    ID=<investigation> FROM=0 TO=4  # what changed
+make context-handoff ID=<investigation> ENTITY=cell:BLR-0042
+```
+
+Time travel is the useful one: `context-show V=2` reconstructs exactly what the agent at
+version 3 was looking at.
+
+---
+
 ## Design decisions
 
 ### Why the LLM does not do arithmetic
@@ -319,16 +402,72 @@ Its methods take entity and time filters even though the file-backed implementat
 them in process, because a production source must push predicates down to the server rather
 than fetching a day of alarms and discarding most of them.
 
-### Why context patches instead of messages *(design intent — milestone 2)*
+### Why context patches instead of messages
 
-Agents will return `ContextPatch` objects against an expected parent version rather than
-rewriting the whole context, so that one shared investigation state exists and optimistic
-concurrency rejects conflicting updates instead of silently losing them. Not yet built.
+An agent reads a context at version N and returns a *patch* declaring `parent_version = N`.
+It never returns a context. Two reasons:
 
-### How handoff views, resume and evaluation will work
+**One shared state.** If agents returned contexts, four analysts running in parallel would
+each return a full context built from what *they* saw, and the last writer would silently
+erase the other three. A patch describes only what that agent learned, so contributions
+compose instead of competing.
 
-Described in the project specification; **not implemented**. Those sections will be written
-here when the code exists, with measured numbers rather than projections.
+**Conflicts become visible.** A patch carries the version it was built against. If the head
+has moved on, the patch is rejected rather than applied to a context it was never reasoned
+about, and the caller rebases and retries. `make context-demo` demonstrates the rejection.
+
+Three overlapping layers enforce it. The patch declares its parent and `apply_patch` refuses
+any other version; the service takes a row lock on the investigation before reading the head,
+so concurrent writers serialise; and `context_versions` has a composite primary key on
+`(investigation_id, version)`. The third layer is the one that actually holds — the first two
+exist so the failure is a clean, explainable rejection rather than a driver error.
+
+### How handoff views work
+
+An agent must not be handed the whole investigation. Each task gets a view: evidence ranked
+for *that* task, trimmed to *that* agent's budget.
+
+Ranking is a deterministic weighted sum with published weights — entity relevance 0.45,
+confidence 0.30, recency 0.15, source preference 0.10 — and every ranked item records its
+factors, so a surprising ranking can be explained rather than re-derived. A model deciding
+what a model gets to see would be unauditable.
+
+Evidence is filled greedily in score order. An item that does not fit is recorded as excluded
+and the fill *continues*, so one large item cannot block several smaller useful ones. The
+consequence — a lower-scored item appearing while a higher-scored one is omitted — is
+intentional and visible in the exclusion list.
+
+The part that matters for trust is that a view states what it left out.
+`HandoffView.exclusion_note()` is written to go into the prompt verbatim, so an agent knows
+its view is partial and can open a question instead of assuming the evidence is absent.
+
+### How replay works
+
+Only two things are stored: the genesis snapshot at version 0 and one patch per version
+after it. The head is recomputed by folding them, so there is exactly one source of truth
+and no possibility of a cached context drifting from the patches meant to produce it.
+
+Replaying from genesis on every read is deliberate at this scale — an investigation
+accumulates a couple of dozen patches, so the fold is cheap, and a cache would reintroduce
+the one failure mode the design exists to prevent. Snapshot caching is the answer at scale
+and would be premature here.
+
+### How compaction keeps its promises
+
+Compaction groups older, low-signal evidence and replaces each group in the *active* set
+with one summary. **Nothing is deleted.** Compacted evidence moves to
+`archived_evidence` and the summary names every identifier it replaced, so a conclusion
+citing compacted evidence still resolves and the final report sees the complete record.
+
+That works because the scarce resource is prompt space, not storage: handoff views rank only
+the active set, so archiving reclaims exactly what was scarce. Three categories are never
+compacted — evidence cited by a hypothesis, configuration changes and topology facts (one
+row can explain a whole incident), and existing summaries.
+
+### How resume works *(design intent — milestone 3)*
+
+PostgreSQL checkpoints, worker leases, heartbeats and recovery. **Not yet built**; this
+section will be written when the code exists.
 
 ---
 
@@ -347,6 +486,11 @@ make test-unit     # unit tests only, no database needed
 
 make scenarios                                   # list available scenarios
 make incident SCENARIO=<name> SEED=<n>           # generate one incident
+
+make context-demo                                # worked investigation end to end
+make context-history ID=<investigation>          # version history
+make context-show ID=<investigation> V=<n>       # a context at any version
+make context-diff ID=<investigation> FROM=A TO=B # what changed between versions
 
 make up            # start postgres, api, worker, jaeger, prometheus, grafana
 make migrate       # alembic upgrade head
@@ -386,7 +530,17 @@ Debugging never requires asking a model what happened.
 ## Known limitations
 
 - **The worker does no work.** It is a labelled placeholder until milestone 3.
-- **No agents, no LLM integration, no context fabric, no evaluation.** Milestones 2–5.
+- **No agents, no LLM integration, no evaluation.** Milestones 3-5. Nothing writes context
+  patches today except `make context-demo` and the test suite.
+- **Token counts in handoff views are estimated**, at four characters per token with a 10%
+  safety margin held back. Real tokenization is provider-specific and, for Anthropic,
+  needs an API round trip — not something a handoff can afford per evidence item. Milestone
+  3 can swap in the real counter behind the same interface.
+- **Compaction grows stored context rather than shrinking it.** Archiving trades storage for
+  prompt space on purpose, since prompt space is the scarce resource, but an investigation
+  that ran for days would accumulate an archive nothing prunes.
+- **Replay recomputes the head from genesis on every read.** Correct and cheap at a couple
+  of dozen patches per investigation; it would need snapshot caching at a different scale.
 - **`/metrics` is not implemented**, so the Prometheus scrape target reports down.
 - **No Grafana dashboard JSON yet** — the provisioning directory is in place and empty.
 - **All 20 sites share the `BLR` prefix.** A single metro region keeps cell identifiers
