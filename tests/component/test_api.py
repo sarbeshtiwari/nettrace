@@ -80,27 +80,17 @@ def test_investigation_routes_are_not_yet_claimed() -> None:
 
 
 @pytest.mark.requires_db
-def test_healthz_against_a_live_database() -> None:
+def test_healthz_against_a_live_database(require_database: None) -> None:
     """End-to-end check against real PostgreSQL.
 
-    Skipped unless a database is reachable, so the default suite does not depend on
-    infrastructure. Run the stack first: ``make up && make migrate``.
+    Skipped unless a migrated database is reachable, so the default suite does not depend
+    on infrastructure. Run the stack first: ``make up && make migrate``.
+
+    Reachability comes from the shared ``require_database`` fixture rather than a private
+    probe. The earlier private version created a sync engine and never disposed it, and the
+    resulting ResourceWarning failed whichever unrelated test later triggered the garbage
+    collector.
     """
-    import sqlalchemy
-
-    from nettrace.config import get_settings
-
-    settings = get_settings()
-    sync_url = str(settings.alembic_database_url)
-    try:
-        engine = sqlalchemy.create_engine(sync_url, pool_pre_ping=True)
-        with engine.connect() as connection:
-            connection.execute(sqlalchemy.text("SELECT 1"))
-    # Broad on purpose: any failure to connect - driver, DNS, auth, refused socket -
-    # means the same thing here, that there is no database to test against.
-    except Exception as exc:  # noqa: BLE001
-        pytest.skip(f"no database reachable at {sync_url}: {exc.__class__.__name__}")
-
     with TestClient(create_app()) as client:
         response = client.get("/healthz")
     assert response.status_code == 200

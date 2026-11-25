@@ -48,14 +48,22 @@ def _database_unavailable_reason() -> str:
         return _probe_result
 
     settings = get_settings()
+    # NullPool and an unconditional dispose, because this engine must leave nothing behind.
+    # A pooled connection surviving the probe is collected later, and with warnings as
+    # errors that ResourceWarning fails whichever unrelated test happens to trigger the
+    # garbage collector - a flake that looks like a bug in the test it lands on.
+    engine = sqlalchemy.create_engine(
+        str(settings.alembic_database_url),
+        poolclass=sqlalchemy.pool.NullPool,
+    )
     try:
-        engine = sqlalchemy.create_engine(str(settings.alembic_database_url), pool_pre_ping=True)
         with engine.connect() as connection:
             tables = sqlalchemy.inspect(connection).get_table_names()
-        engine.dispose()
     except Exception as exc:  # noqa: BLE001 - any connection failure means "no database"
         _probe_result = f"{NO_DATABASE} ({exc.__class__.__name__})"
         return _probe_result
+    finally:
+        engine.dispose()
 
     missing = {"investigations", "context_versions"} - set(tables)
     _probe_result = f"migrations not applied, missing {sorted(missing)}" if missing else ""
