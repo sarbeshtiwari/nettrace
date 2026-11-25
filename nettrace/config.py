@@ -35,7 +35,7 @@ class Settings(BaseSettings):
     #: Sync driver, used by Alembic. Alembic's migration runner is synchronous, so it needs
     #: its own URL rather than reusing the asyncpg one.
     alembic_database_url: PostgresDsn = Field(
-        default=PostgresDsn("postgresql+psycopg2://nettrace:nettrace@localhost:5432/nettrace"),
+        default=PostgresDsn("postgresql+psycopg://nettrace:nettrace@localhost:5432/nettrace"),
     )
 
     # --- api --------------------------------------------------------------------

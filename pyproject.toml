@@ -14,26 +14,36 @@ authors = [{ name = "sarbeshtiwari", email = "sarbeshtiwari39@gmail.com" }]
 # entry here is actually imported by code that exists. LangGraph, the Anthropic SDK and
 # OpenTelemetry land in milestones 3 and 4.
 dependencies = [
-    "fastapi~=0.115.0",
+    # Bumped from 0.115 for milestone 3: sse-starlette needs starlette >= 0.49, which
+    # 0.115 caps below. SSE could be hand-rolled on StreamingResponse, but client
+    # disconnect detection and keepalive pings are worth a maintained dependency.
+    "fastapi~=0.168.1",
     "uvicorn[standard]~=0.32.0",
     "pydantic~=2.9.0",
     "pydantic-settings~=2.6.0",
     "sqlalchemy[asyncio]~=2.0.36",
     "asyncpg~=0.30.0",
+    # psycopg 3 serves two synchronous consumers: Alembic's migration runner and
+    # LangGraph's PostgreSQL checkpointer, which requires it specifically. Using it for
+    # both keeps the project to two drivers rather than three.
+    "psycopg[binary]~=3.2.0",
     "alembic~=1.14.0",
     "networkx~=3.4.0",
     "pandas~=2.2.0",
     "pyarrow~=18.0.0",
+    # Milestone 3: agent orchestration, checkpointing, the LLM provider and SSE.
+    "langgraph~=1.3.3",
+    "langgraph-checkpoint-postgres~=3.3.0",
+    "anthropic~=2.21.0",
+    "sse-starlette~=4.0.0",
 ]
 
 [project.optional-dependencies]
 dev = [
-    # Alembic's migration runner is synchronous, so applying migrations - locally or in CI
-    # - needs a sync driver alongside the asyncpg one the application uses.
-    "psycopg2-binary~=2.9.10",
     "pytest~=8.3.0",
     "pytest-asyncio~=0.24.0",
     "hypothesis~=6.119.0",
+    # Required by fastapi.testclient; the Anthropic SDK uses httpx2 independently.
     "httpx~=0.27.0",
     "ruff~=0.7.0",
     "mypy~=1.13.0",

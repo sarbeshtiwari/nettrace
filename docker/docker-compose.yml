@@ -33,7 +33,7 @@ services:
       dockerfile: Dockerfile
     environment:
       DATABASE_URL: postgresql+asyncpg://nettrace:nettrace@postgres:5432/nettrace
-      ALEMBIC_DATABASE_URL: postgresql+psycopg2://nettrace:nettrace@postgres:5432/nettrace
+      ALEMBIC_DATABASE_URL: postgresql+psycopg://nettrace:nettrace@postgres:5432/nettrace
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       LLM_PROVIDER: ${LLM_PROVIDER:-fake}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
@@ -63,7 +63,7 @@ services:
     command: ["python", "-m", "nettrace.runtime.worker"]
     environment:
       DATABASE_URL: postgresql+asyncpg://nettrace:nettrace@postgres:5432/nettrace
-      ALEMBIC_DATABASE_URL: postgresql+psycopg2://nettrace:nettrace@postgres:5432/nettrace
+      ALEMBIC_DATABASE_URL: postgresql+psycopg://nettrace:nettrace@postgres:5432/nettrace
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       LLM_PROVIDER: ${LLM_PROVIDER:-fake}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}

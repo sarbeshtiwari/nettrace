@@ -15,7 +15,7 @@ from nettrace.config import Settings, get_settings
 def test_defaults_target_a_local_database() -> None:
     settings = Settings(_env_file=None)
     assert "asyncpg" in str(settings.database_url)
-    assert "psycopg2" in str(settings.alembic_database_url)
+    assert "psycopg" in str(settings.alembic_database_url)
     assert settings.llm_provider == "fake", "tests must never default to a real provider"
 
 

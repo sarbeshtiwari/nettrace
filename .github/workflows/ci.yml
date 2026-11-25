@@ -16,7 +16,7 @@ env:
   PYTHON_VERSION: "3.12"
   # Matches the venv defaults in nettrace.config, so no .env file is needed in CI.
   DATABASE_URL: postgresql+asyncpg://nettrace:nettrace@localhost:5432/nettrace
-  ALEMBIC_DATABASE_URL: postgresql+psycopg2://nettrace:nettrace@localhost:5432/nettrace
+  ALEMBIC_DATABASE_URL: postgresql+psycopg://nettrace:nettrace@localhost:5432/nettrace
   LLM_PROVIDER: fake
 
 jobs:
