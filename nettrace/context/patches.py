@@ -254,6 +254,52 @@ def _apply_rescores(
     return updated
 
 
+def rebase_patch(patch: ContextPatch, head: InvestigationContext) -> ContextPatch:
+    """Rewrite *patch* so it applies cleanly to *head*.
+
+    Bumping the parent version is only half a rebase. A patch built against an older version
+    can also have stale *content*: two analysts running concurrently both read version N, so
+    neither sees the hypothesis the other is about to add, and whichever loses the race would
+    then be re-applied with a hypothesis that now exists.
+
+    What is dropped, and why each is safe to drop:
+
+    * **Hypotheses that now exist.** Another agent asserted the same thing first. Hypotheses
+      are identified by what they assert, so this is agreement, not a conflict - and the
+      ranker will attach this agent's evidence to the one already on the record.
+    * **Questions already open or already closed.** The same question asked twice is one
+      question.
+    * **Closures of questions no longer open.** Somebody else answered it.
+    * **Rescores of hypotheses that no longer exist.**
+
+    Evidence is never dropped: adding an observation that already exists is a merge, which
+    is exactly what should happen.
+
+    Returns:
+        A patch that targets ``head.version`` and references only things that exist.
+    """
+    return patch.model_copy(
+        update={
+            "parent_version": head.version,
+            "add_evidence": patch.add_evidence,
+            "add_hypotheses": tuple(
+                item for item in patch.add_hypotheses if item.id not in head.hypotheses
+            ),
+            "rescore_hypotheses": tuple(
+                item for item in patch.rescore_hypotheses if item.hypothesis_id in head.hypotheses
+            ),
+            "open_questions": tuple(
+                item
+                for item in patch.open_questions
+                if item.id not in head.open_questions and item.id not in head.closed_questions
+            ),
+            "close_questions": tuple(
+                item for item in patch.close_questions if item.question_id in head.open_questions
+            ),
+        }
+    )
+
+
 def apply_patch(context: InvestigationContext, patch: ContextPatch) -> InvestigationContext:
     """Return a new context with *patch* applied.
 

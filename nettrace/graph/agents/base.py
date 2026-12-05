@@ -20,6 +20,7 @@ worth seeing rather than an error to swallow.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -121,6 +122,17 @@ def resolve_evidence_ids(
     return tuple(resolved), tuple(phantom)
 
 
+def stable_digest(text: str, length: int = 8) -> str:
+    """A reproducible short digest of *text*.
+
+    Python's ``hash`` is salted per process, so identifiers derived from it change between
+    runs. These identifiers are persisted and compared after a resume - a question or
+    hypothesis would otherwise be duplicated by the same agent reaching the same conclusion
+    in a different process.
+    """
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:length]
+
+
 def build_questions(
     proposed: Sequence[ProposedQuestion],
     *,
@@ -136,7 +148,7 @@ def build_questions(
     questions: list[Question] = []
     seen = set(existing.open_questions) | set(existing.closed_questions)
     for item in proposed:
-        identifier = f"q-{author}-{abs(hash(item.text)) % 10**8:08d}"
+        identifier = f"q-{author}-{stable_digest(item.text)}"
         if identifier in seen:
             continue
         seen.add(identifier)

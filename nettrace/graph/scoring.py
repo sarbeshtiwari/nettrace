@@ -31,7 +31,12 @@ from typing import Final
 import networkx as nx
 
 from nettrace.context.normalizers.common import SOURCE_RELIABILITY
-from nettrace.context.schemas import Evidence, Hypothesis, InvestigationContext
+from nettrace.context.schemas import (
+    Evidence,
+    EvidenceSource,
+    Hypothesis,
+    InvestigationContext,
+)
 from nettrace.simulator.topology import descendants_of
 
 #: The answer when no hypothesis is strong enough. Matches the simulator's ground-truth
@@ -144,6 +149,32 @@ class Ranking:
     def top(self, count: int = 3) -> tuple[ScoreBreakdown, ...]:
         """The strongest *count* hypotheses, for top-N accuracy in milestone 5."""
         return self.breakdowns[:count]
+
+
+#: Sources whose evidence reports a symptom rather than a candidate cause. An alarm or a
+#: degraded KPI says something is wrong *here*; a configuration record or a topology fact
+#: says something about an entity without claiming it is affected.
+_SYMPTOM_SOURCES: Final[frozenset[EvidenceSource]] = frozenset(
+    {EvidenceSource.ALARM, EvidenceSource.KPI}
+)
+
+
+def derive_symptom_entities(context: InvestigationContext) -> frozenset[str]:
+    """Entities actually reporting symptoms, derived from the evidence.
+
+    Deliberately not the investigation scope. Triage puts an entity's *upstream chain* in
+    scope precisely because that is where a cause might be, so the scope is a mix of
+    suspects and victims. Scoring topology fit against that mix permanently caps the correct
+    answer: a site cannot explain symptoms at its own parent link, so a hypothesis blaming
+    the site scores at most the fraction of the scope that sits beneath it - however right it
+    is.
+
+    Using the entities that alarmed or degraded instead asks the question that matters:
+    would a fault here explain what is actually broken.
+    """
+    return frozenset(
+        item.entity for item in context.evidence.values() if item.source in _SYMPTOM_SOURCES
+    )
 
 
 def _independent_groups(
@@ -358,8 +389,8 @@ def rank_hypotheses(
         context: The investigation context to score from.
         graph: Network topology, for the structural factors.
         incident_start: When the fault began, for temporal correlation.
-        symptom_entities: Entities actually reporting symptoms. Defaults to the context's
-            scope.
+        symptom_entities: Entities actually reporting symptoms. Defaults to those with
+            alarm or KPI evidence - see :func:`derive_symptom_entities`.
         weights: Factor weights.
         thresholds: When a ranking is strong enough to act on.
 
@@ -368,7 +399,7 @@ def rank_hypotheses(
     """
     limits = thresholds or ScoringThresholds()
     symptoms = (
-        symptom_entities if symptom_entities is not None else frozenset(context.scope_entities)
+        symptom_entities if symptom_entities is not None else derive_symptom_entities(context)
     )
 
     breakdowns = tuple(

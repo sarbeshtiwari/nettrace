@@ -44,6 +44,7 @@ from nettrace.graph.agents.base import (
     make_handoff,
     render_view,
     resolve_evidence_ids,
+    stable_digest,
 )
 from nettrace.graph.agents.schemas import AnalystOutput, ProposedHypothesis
 from nettrace.simulator.records import LogLevel, Metric
@@ -296,7 +297,7 @@ def _to_hypotheses(
     hypotheses: list[Hypothesis] = []
     phantom: list[str] = []
 
-    for index, item in enumerate(proposed):
+    for item in proposed:
         supporting, missing_support = resolve_evidence_ids(
             item.supporting_evidence_ids, context, collected
         )
@@ -312,9 +313,27 @@ def _to_hypotheses(
         contradicting = tuple(ref for ref in contradicting if ref not in set(supporting))
 
         root_entity = item.root_entity if item.root_entity in deps.graph else None
+
+        # A hypothesis is identified by what it asserts - this cause, at this entity - and
+        # deliberately NOT by who proposed it or how they worded it.
+        #
+        # This matters more than it looks. Four analysts examining four sources routinely
+        # reach the same conclusion, which is the strongest signal an investigation can
+        # produce. With author-scoped identifiers each would file a separate hypothesis, and
+        # the scorer's margin rule would then read four analysts agreeing as four candidates
+        # too close to separate - turning unanimity into "no actionable root cause". Sharing
+        # the identifier makes agreement consolidate onto one hypothesis that accumulates
+        # everyone's evidence, which is what agreement should do.
+        identifier = f"hyp-{item.root_cause_type.value}-{stable_digest(str(root_entity), 6)}"
+        if identifier in context.hypotheses:
+            # Already on the record, proposed by whichever analyst got there first. The
+            # ranker attaches this analyst's evidence to it; re-adding would be rejected and
+            # re-asserting an unchanged conclusion is not new information.
+            continue
+
         hypotheses.append(
             Hypothesis(
-                id=f"hyp-{author}-{index}-{abs(hash(item.statement)) % 10**6:06d}",
+                id=identifier,
                 statement=item.statement,
                 supporting_evidence=supporting,
                 contradicting_evidence=contradicting,

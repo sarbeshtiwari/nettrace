@@ -198,7 +198,6 @@ async def run(
         projected,
         deps.graph,
         incident_start=deps.incident_start,
-        symptom_entities=frozenset(projected.scope_entities),
         thresholds=thresholds,
     )
 
