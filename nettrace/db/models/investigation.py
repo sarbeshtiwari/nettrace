@@ -16,7 +16,7 @@ from enum import StrEnum
 from sqlalchemy import Index, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
-from nettrace.db.models.base import Base, TimestampTz, utc_now
+from nettrace.db.models.base import Base, TimestampTz, enum_column, utc_now
 
 
 class InvestigationStatus(StrEnum):
@@ -52,7 +52,7 @@ class Investigation(Base):
     trigger_alarm_id: Mapped[str] = mapped_column(String(64), nullable=False)
 
     status: Mapped[InvestigationStatus] = mapped_column(
-        String(32),
+        enum_column(InvestigationStatus),
         nullable=False,
         default=InvestigationStatus.QUEUED,
     )

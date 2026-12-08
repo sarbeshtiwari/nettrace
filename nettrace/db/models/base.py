@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from enum import StrEnum
 from typing import Annotated
 
-from sqlalchemy import DateTime, MetaData
+from sqlalchemy import DateTime, Enum, MetaData
 from sqlalchemy.orm import DeclarativeBase, mapped_column
 
 #: Explicit naming convention so Alembic generates stable, readable constraint names.
@@ -29,6 +30,29 @@ class Base(DeclarativeBase):
 def utc_now() -> datetime:
     """Current time as an aware UTC datetime."""
     return datetime.now(UTC)
+
+
+def enum_column(enum_type: type[StrEnum], *, length: int = 32) -> Enum:
+    """A VARCHAR column that round-trips *enum_type* rather than plain strings.
+
+    Declaring ``Mapped[JobStatus]`` over a bare ``String`` compiles and stores correctly, but
+    reads back a ``str`` - so the annotation quietly lies and ``status is JobStatus.QUEUED``
+    is false for a row loaded from the database. This keeps the declared type honest.
+
+    ``native_enum=False`` keeps the storage a VARCHAR rather than a PostgreSQL enum type,
+    because adding a member to a native enum needs a migration and a new status is a routine
+    change. ``create_constraint=False`` leaves the DDL alone, so this is a read/write
+    coercion rather than a schema change. ``values_callable`` stores the member *values* -
+    without it SQLAlchemy stores the member *names*, which would write "QUEUED" where every
+    query and the existing rows expect "queued".
+    """
+    return Enum(
+        enum_type,
+        native_enum=False,
+        create_constraint=False,
+        length=length,
+        values_callable=lambda members: [member.value for member in members],
+    )
 
 
 #: Timestamps are stored with timezone and default to now on insert. Every timestamp in
