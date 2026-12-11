@@ -8,6 +8,8 @@ generation runs (determinism, stale-file cleanup) create their own with ``tmp_pa
 
 from __future__ import annotations
 
+import asyncio
+import sys
 from collections.abc import Callable
 
 import pytest
@@ -16,6 +18,21 @@ from nettrace.simulator.generator import IncidentSummary, generate_incident
 
 #: Seed used wherever a test needs "some incident" rather than a specific one.
 DEFAULT_TEST_SEED = 6
+
+
+@pytest.fixture(scope="session")
+def event_loop_policy() -> asyncio.AbstractEventLoopPolicy:
+    """Run async tests on a loop psycopg can use.
+
+    LangGraph's PostgreSQL checkpointer goes through psycopg's async driver, which refuses
+    Windows' default ProactorEventLoop. Without this the worker-recovery tests fail on a
+    Windows host with an error about event loops rather than about anything under test -
+    while passing in CI, which runs Linux.
+    """
+    if sys.platform == "win32":
+        return asyncio.WindowsSelectorEventLoopPolicy()
+    return asyncio.DefaultEventLoopPolicy()
+
 
 IncidentFactory = Callable[..., IncidentSummary]
 

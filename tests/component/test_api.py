@@ -69,14 +69,22 @@ def test_the_openapi_schema_is_generated() -> None:
     assert "/healthz" in schema["paths"]
 
 
-def test_investigation_routes_are_not_yet_claimed() -> None:
-    """Milestone 1 ships no investigation endpoints, so none should answer.
+def test_creating_an_investigation_requires_an_idempotency_key() -> None:
+    """The caller is usually an alarm pipeline that retries on any ambiguous response.
 
-    Guards against a stub route being added that returns a plausible response without
-    doing anything - the kind of thing that makes a milestone look complete when it is not.
+    Without a key, a retry would open a second investigation of the same incident. This
+    replaces a milestone 1 test that asserted the route did not exist yet.
     """
     with _client() as client:
-        assert client.post("/investigations").status_code == 404
+        missing_body = client.post("/investigations")
+        assert missing_body.status_code == 422, "the body is required"
+
+        no_key = client.post(
+            "/investigations",
+            json={"incident_path": "x", "trigger_alarm_id": "alm-1"},
+        )
+    assert no_key.status_code == 400
+    assert "Idempotency-Key" in no_key.json()["detail"]
 
 
 @pytest.mark.requires_db

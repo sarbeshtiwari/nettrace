@@ -27,6 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engin
 
 from nettrace.config import get_settings
 from nettrace.db.models import Investigation, InvestigationStatus
+from nettrace.db.session import dispose_engine, get_engine, get_session_factory
 
 #: Reason reported when the suite skips database tests.
 NO_DATABASE = "no PostgreSQL reachable; start it with `make up && make migrate`"
@@ -68,6 +69,24 @@ def _database_unavailable_reason() -> str:
     missing = {"investigations", "context_versions"} - set(tables)
     _probe_result = f"migrations not applied, missing {sorted(missing)}" if missing else ""
     return _probe_result
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def reset_process_engine() -> AsyncIterator[None]:
+    """Dispose the process-wide engine after every test.
+
+    The worker reaches the database through ``session_scope``, which uses a cached
+    process-wide engine. pytest-asyncio gives each test its own event loop, so a connection
+    pooled during one test belongs to a loop that is closed by the time the next test - or
+    the garbage collector - touches it, and asyncpg then raises "Event loop is closed" from
+    somewhere unrelated to whatever is actually being tested.
+
+    Disposing and clearing the caches makes each test start with no inherited connections.
+    """
+    yield
+    await dispose_engine()
+    get_engine.cache_clear()
+    get_session_factory.cache_clear()
 
 
 @pytest.fixture(scope="session")

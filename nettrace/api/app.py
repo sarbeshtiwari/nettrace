@@ -1,8 +1,7 @@
 """FastAPI application.
 
-Milestone 1 exposes only the health check. Investigation routes, Server-Sent Events and the
-Prometheus endpoint arrive in milestones 3 and 4; adding stubs for them now would create
-endpoints that answer without doing anything.
+Health and the investigation routes. The Prometheus endpoint arrives in milestone 4; adding
+a stub for it now would create an endpoint that answers without reporting anything.
 """
 
 from __future__ import annotations
@@ -13,7 +12,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
-from nettrace.api.routes import health
+from nettrace.api.routes import health, investigations
 from nettrace.config import get_settings
 from nettrace.db.session import dispose_engine
 
@@ -50,6 +49,7 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
     app.include_router(health.router)
+    app.include_router(investigations.router)
     return app
 
 

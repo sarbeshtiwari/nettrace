@@ -64,9 +64,9 @@ class ClaimedJob:
     id: str
     investigation_id: str
     attempts: int
-    #: True when the previous holder's lease had lapsed, meaning this is a recovery rather
-    #: than a first run. The worker resumes from the checkpoint either way, but the
-    #: distinction belongs in the logs.
+    #: True when the job was already running when claimed, meaning its previous holder's
+    #: lease had lapsed. The worker resumes from the checkpoint either way, but a genuine
+    #: recovery and a deliberate requeue should not read the same in the logs.
     recovered: bool
 
 
@@ -129,6 +129,16 @@ async def claim_next(
     claimed = await session.execute(
         text(
             """
+            WITH candidate AS (
+                 SELECT id, status AS prior_status
+                   FROM investigation_jobs
+                  WHERE status = 'queued'
+                     OR (status = 'running'
+                         AND (lease_expires_at IS NULL OR lease_expires_at <= :now))
+                  ORDER BY created_at
+                    FOR UPDATE SKIP LOCKED
+                  LIMIT 1
+            )
             UPDATE investigation_jobs AS j
                SET status = 'running',
                    leased_by = :worker_id,
@@ -136,18 +146,9 @@ async def claim_next(
                    last_heartbeat_at = :now,
                    attempts = j.attempts + 1,
                    updated_at = :now
-             WHERE j.id = (
-                   SELECT candidate.id
-                     FROM investigation_jobs AS candidate
-                    WHERE candidate.status = 'queued'
-                       OR (candidate.status = 'running'
-                           AND (candidate.lease_expires_at IS NULL
-                                OR candidate.lease_expires_at <= :now))
-                    ORDER BY candidate.created_at
-                    FOR UPDATE SKIP LOCKED
-                    LIMIT 1
-             )
-         RETURNING j.id, j.investigation_id, j.attempts
+              FROM candidate
+             WHERE j.id = candidate.id
+         RETURNING j.id, j.investigation_id, j.attempts, candidate.prior_status
             """
         ),
         {"worker_id": worker_id, "deadline": deadline, "now": moment},
@@ -160,9 +161,11 @@ async def claim_next(
         id=row.id,
         investigation_id=row.investigation_id,
         attempts=row.attempts,
-        # A first claim has attempts == 1 after the increment; anything higher means this
-        # job has been claimed before and is being recovered.
-        recovered=row.attempts > 1,
+        # Recovery means the job was already *running* when it was claimed - its previous
+        # holder's lease had lapsed. Deriving it from the attempt count instead would also
+        # call a deliberate requeue after human approval a "recovery", which is misleading
+        # in exactly the logs an operator reads when something has gone wrong.
+        recovered=row.prior_status == JobStatus.RUNNING.value,
     )
 
 
@@ -271,6 +274,48 @@ async def request_cancellation(session: AsyncSession, investigation_id: str) -> 
         )
     )
     return True
+
+
+async def record_approval(
+    session: AsyncSession,
+    investigation_id: str,
+    *,
+    approved: bool,
+    note: str | None,
+) -> None:
+    """Store a human decision for the worker to resume the graph with.
+
+    Kept on the job rather than in the context version history: that history is a chain of
+    patches replay must fold, and a row that is not a patch would break reconstruction of
+    every version after it.
+    """
+    job = await get_job(session, investigation_id)
+    await session.execute(
+        update(InvestigationJob)
+        .where(InvestigationJob.id == job.id)
+        .values(
+            approval_decision={"approved": approved, "note": note},
+            updated_at=datetime.now(UTC),
+        )
+    )
+
+
+async def take_approval(session: AsyncSession, investigation_id: str) -> dict[str, object] | None:
+    """Read and clear the pending decision.
+
+    Cleared on read so a resumed graph cannot consume the same approval twice - which would
+    matter if a worker crashed after resuming but before finishing.
+    """
+    job = await get_job(session, investigation_id)
+    decision = job.approval_decision
+    if decision is None:
+        return None
+    await session.execute(
+        update(InvestigationJob)
+        .where(InvestigationJob.id == job.id)
+        .values(approval_decision=None, updated_at=datetime.now(UTC))
+    )
+    return decision
 
 
 async def requeue(session: AsyncSession, investigation_id: str) -> InvestigationJob:

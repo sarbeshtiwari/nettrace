@@ -18,6 +18,7 @@ from __future__ import annotations
 from enum import StrEnum
 
 from sqlalchemy import CheckConstraint, ForeignKey, Index, Integer, String, Text
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from nettrace.db.models.base import Base, TimestampTz, enum_column, utc_now
@@ -86,6 +87,16 @@ class InvestigationJob(Base):
 
     #: Why the job failed, when it did.
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    #: A human's decision on the proposed remediation, waiting for the worker to resume the
+    #: graph with it.
+    #:
+    #: It lives here rather than in the context version history because the history is a
+    #: chain of ContextPatch rows that replay must be able to fold - inserting a row that is
+    #: not a patch would break reconstruction of every later version. The decision is also
+    #: runtime state rather than investigation state: it exists only between the approval
+    #: call and the resume that consumes it.
+    approval_decision: Mapped[dict[str, object] | None] = mapped_column(JSONB, nullable=True)
 
     created_at: Mapped[TimestampTz] = mapped_column(nullable=False, default=utc_now)
     updated_at: Mapped[TimestampTz] = mapped_column(

@@ -15,7 +15,7 @@ SEED    ?= 42
 
 .DEFAULT_GOAL := help
 .PHONY: help venv install lint fmt fmt-check typecheck test test-unit incident scenarios \
-        up down logs migrate revision psql api worker clean
+        up down logs migrate revision psql api worker worker-stop worker-start clean
 
 help: ## Show available commands
 	@grep -hE '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) \
@@ -97,6 +97,12 @@ migrate: ## Apply migrations inside the api container
 revision: ## Autogenerate a migration: make revision M="message"
 	@test -n "$(M)" || { echo 'M is required, e.g. make revision M="add context versions"'; exit 2; }
 	$(COMPOSE) exec api alembic revision --autogenerate -m "$(M)"
+
+worker-stop: ## Stop the worker container (the recovery tests want the queue to themselves)
+	$(COMPOSE) stop worker
+
+worker-start: ## Start the worker container again
+	$(COMPOSE) start worker
 
 psql: ## Open a psql shell
 	$(COMPOSE) exec postgres psql -U nettrace -d nettrace
