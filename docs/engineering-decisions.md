@@ -274,11 +274,11 @@ mitigated by labelling it in all three places rather than by leaving it out.
 | KPI statistics, gap detection | pandas | Built |
 | Configuration comparison | Python | Built |
 | Context versioning, concurrency | Python + PostgreSQL | Built |
-| Orchestration | LangGraph | Milestone 3 |
-| Ambiguous evidence interpretation | LLM | Milestone 3 |
-| Hypothesis generation | LLM-assisted | Milestone 3 |
-| Root-cause scoring | Deterministic Python | Milestone 3 |
-| Final explanation | LLM | Milestone 3 |
+| Orchestration | LangGraph | Built |
+| Ambiguous evidence interpretation | LLM | Built |
+| Hypothesis generation | LLM-assisted | Built |
+| Root-cause scoring | Deterministic Python | Built |
+| Final explanation | LLM | Built |
 | Ground-truth evaluation | Python | Milestone 5 |
 
 The model is never used for sorting timestamps, averaging values, comparing configuration
@@ -479,6 +479,243 @@ clear skip.
 
 ---
 
+## Milestone 3 - agents, worker and API
+
+### Current Claude models reject `temperature`
+
+**Decision.** `LLMRequest` has no temperature. Reasoning depth is steered with
+`output_config.effort`.
+
+**Why.** Sending `temperature` to a current model returns a 400 - the sampling controls were
+removed. This invalidated a claim the design had been resting on: reproducibility cannot come
+from pinning temperature to zero. It comes from the fake provider, which every test and the
+CI evaluation use, and the evaluation report states which provider produced its numbers.
+
+**Cost.** A real-provider investigation is not reproducible. That is a property of the model,
+not a gap in the harness, and saying so is better than implying otherwise.
+
+---
+
+### Structured output repairs exactly once
+
+**Decision.** One repair attempt, then the step is marked `invalid_output` and the
+investigation continues without it.
+
+**Alternatives.** Retrying until valid.
+
+**Why.** The two failure modes differ in kind. A model that produced *nearly* valid output -
+a missing field, a number as a string - usually fixes it when shown the error. A model that
+misunderstood the task produces the same wrong shape however many times it is asked, and each
+retry costs real tokens and latency for nothing. Unbounded repair turns a malformed reply into
+a budget leak.
+
+**What happens when it fails.** The step is recorded as `invalid_output` rather than hidden.
+An investigation missing its log analyst's findings should say so rather than presenting a
+thinner conclusion as a complete one.
+
+---
+
+### A hypothesis is identified by what it asserts
+
+**Decision.** `hyp-{root_cause_type}-{digest(root_entity)}`, with neither the proposing agent
+nor the wording in it.
+
+**Why.** This was a bug found by running the system, not by reading it. Four analysts
+examining four sources routinely reach the same conclusion, which is the strongest signal an
+investigation can produce. With author-scoped identifiers each filed a separate hypothesis,
+and the scorer's margin rule then read four analysts agreeing as four candidates too close to
+separate - concluding "no actionable root cause" on unanimity. Sharing the identifier makes
+agreement consolidate onto one hypothesis that accumulates everyone's evidence.
+
+**Cost.** Two genuinely different arguments for the same cause at the same entity collapse
+into one. The ranker attaches both sets of evidence, so nothing is lost but the distinct
+phrasing.
+
+---
+
+### Symptoms are derived from evidence, not from the scope
+
+**Decision.** `derive_symptom_entities` returns entities with alarm or KPI evidence.
+`rank_hypotheses` defaults to that rather than to `context.scope_entities`.
+
+**Why.** Also found by running it. Triage deliberately puts an entity's *upstream chain* in
+scope, because that is where a cause might be - so the scope is a mix of suspects and
+victims. Scoring topology fit against that mix permanently caps the correct answer: a site
+cannot explain symptoms at its own parent link, so a hypothesis blaming the site scored at
+most the fraction of the scope beneath it, however right it was. In the worked example this
+held the correct answer at 0.5 topology fit and cost it the ranking.
+
+---
+
+### Concurrent agents need concurrent transactions
+
+**Decision.** `OrchestratorDeps` holds a session *factory*. Every agent opens its own session,
+and `apply_with_rebase` opens a fresh one per attempt.
+
+**Why.** The immediate symptom was "Session is already flushing" - a SQLAlchemy
+`AsyncSession` cannot be used from two tasks at once. The real problem was worse: one shared
+session is one transaction, and a transaction cannot contend with itself. `SELECT ... FOR
+UPDATE` would have serialised nothing and a stale patch could never have been detected,
+because every agent would be writing inside the transaction that read the head. The
+concurrency control had nothing to control.
+
+A fresh transaction per rebase attempt is also required rather than tidy: a rejected patch
+leaves its transaction unusable, so retrying inside it would fail for a different reason than
+the one being handled.
+
+---
+
+### Rebasing rewrites content, not just the parent version
+
+**Decision.** `rebase_patch` drops hypotheses that now exist, questions already open or
+closed, closures of questions no longer open, and rescores of hypotheses that no longer
+exist. Evidence is never dropped.
+
+**Why.** Bumping `parent_version` is half a rebase. Two analysts running concurrently both
+read version N, so neither sees the hypothesis the other is about to add; whichever loses the
+race was then re-applied unchanged and rejected on *content* rather than on version. This is
+the "rebase or retry" the specification asks for; the first implementation only did the
+trivial half.
+
+Evidence is exempt because adding an observation that already exists is a merge, which is
+exactly what should happen.
+
+---
+
+### The job queue is a table, not a broker
+
+**Decision.** `investigation_jobs` with `SELECT ... FOR UPDATE SKIP LOCKED`.
+
+**Alternatives.** Redis, RabbitMQ, SQS.
+
+**Why.** PostgreSQL is already a hard dependency for the context fabric. A table gives
+exactly-once claiming without a second piece of infrastructure to run, monitor and keep
+consistent, and the job and the work it produces then commit against the same server - so a
+job marked complete and the context version it produced cannot disagree.
+
+`SKIP LOCKED` is doing real work: without it a worker pool serialises on the head of the
+queue, each worker waiting for the one in front. The claim is one statement because
+select-then-update leaves a window where two workers both read the same row as claimable.
+
+**Cost.** Polling rather than push, so a queued job waits up to one poll interval. At
+investigation latencies of seconds that is immaterial.
+
+---
+
+### The lease spans several heartbeats
+
+**Decision.** 60-second lease, 15-second heartbeat.
+
+**Why.** If a lease lapsed after one missed beat, an ordinary scheduling delay - a slow event
+loop tick, a garbage-collection pause - would look like a death, and two workers would run the
+same investigation. That is the one thing the lease exists to prevent. A few seconds of
+delayed recovery is a far cheaper failure than a split-brain investigation.
+
+**Verified.** A worker is cancelled mid-investigation, its lease expired, and a second worker
+claims the job and carries it to the approval pause - with replay still reconstructing the
+head afterwards.
+
+---
+
+### "Recovered" means the job was running when claimed
+
+**Decision.** Derived from the job's prior status, read through a CTE, not from
+`attempts > 1`.
+
+**Why.** The attempt counter also increments on a deliberate requeue after human approval, so
+every approved investigation logged "recovered from a lapsed lease" - in exactly the logs an
+operator reads when something has gone wrong. A diagnostic that cries wolf is worse than no
+diagnostic.
+
+---
+
+### The approval decision lives on the job
+
+**Decision.** `investigation_jobs.approval_decision`, consumed by the worker through
+`Command(resume=...)` and cleared on read.
+
+**Alternatives.** A row in `context_versions`, which was the first implementation.
+
+**Why.** `context_versions` is a chain of `ContextPatch` rows that replay folds into every
+later version. Inserting a row that is not a patch would break reconstruction from that point
+onwards - the investigation's whole history after the approval. The decision is also runtime
+state rather than investigation state: it exists only between the API call that records it and
+the resume that consumes it. Clearing it on read means a worker that crashes after resuming
+cannot consume the same approval twice.
+
+---
+
+### Creation is idempotent through a constraint, and returns 202
+
+**Decision.** A unique index on `idempotency_key`; the insert is attempted and the
+`IntegrityError` is caught.
+
+**Why.** Check-then-insert loses the race it exists to handle: two concurrent requests with
+the same key both find no row, both insert, and without the constraint both succeed. The
+lookup before the insert is an optimisation that usually avoids the error path, not the
+guarantee.
+
+202 rather than 201 because nothing has been investigated by the time the response is
+written. A 201 would say otherwise.
+
+---
+
+### Events are SSE over the persisted step history
+
+**Decision.** The stream polls `agent_steps` from a client-supplied sequence number.
+
+**Alternatives.** An in-process pub/sub.
+
+**Why.** The work outlives any one HTTP request and runs in a different process. A client
+that reconnects resumes from the last sequence it saw, and one that connects late still sees
+the whole run - neither of which an in-memory subscription offers. The step table also feeds
+milestone 4's metrics and milestone 5's token accounting, so it has to exist regardless.
+
+**Cost.** Up to one poll interval of latency, and a polling query per connected client.
+
+---
+
+### Checkpoint tables are LangGraph's, not Alembic's
+
+**Decision.** `AsyncPostgresSaver.setup()` creates them at worker startup.
+
+**Why.** The layout belongs to the library. Freezing a copy of it into this project's
+migrations would mean reconciling the two on every upgrade, and the library already treats
+`setup()` as idempotent. The boundary is explicit rather than accidental.
+
+---
+
+### psycopg refuses Windows' default event loop
+
+**Finding, not a decision.** LangGraph's PostgreSQL checkpointer goes through psycopg's async
+driver, which raises on Windows' `ProactorEventLoop`. Containers run Linux so deployment never
+hits it, but a worker started on a Windows host failed at the first checkpoint with an error
+naming the event loop and nothing about NetTrace. The worker now starts on a
+`SelectorEventLoop` there, and the test suite sets the matching loop policy.
+
+---
+
+### Test findings worth keeping
+
+Three test-only bugs that each taught something:
+
+* **A probe engine that was never disposed.** psycopg 3 reports the surviving connection on
+  collection, and with warnings-as-errors that failed whichever *unrelated* test next
+  triggered the garbage collector.
+* **The process-wide engine outliving its event loop.** pytest-asyncio gives each test a new
+  loop; a connection pooled in one test belongs to a closed loop by the next. Component tests
+  now dispose it between tests.
+* **A resume-conflict test that passed for the wrong reason.** It called `claim_next`, which
+  takes *the next available* job - with other queued work present that was somebody else's
+  job, and the assertion never touched the row it was about. It now sets the state it needs
+  directly.
+
+A fourth is environmental rather than a bug: a running worker container competes for the same
+queue and will claim a test's job, which is the queue working correctly. `make worker-stop`
+exists for that; CI runs no worker container.
+
+---
+
 ## Known limitations
 
 Carried in the README under *Known limitations* and kept in sync with it. The short version:
@@ -486,4 +723,6 @@ the worker does no work, there are no agents or evaluation numbers yet, `/metric
 unimplemented, all sites share one metro prefix, and site adjacency is a ring. From
 milestone 2: handoff token counts are estimated rather than measured, compaction grows
 stored context in exchange for prompt space, and replay recomputes the head from genesis
-on every read.
+on every read. From milestone 3: there is no timeout, retry policy or concurrency limit
+yet - those are milestone 4 - and the fake investigator recognises evidence signatures
+rather than reasoning, so its accuracy says nothing about a real model's.

@@ -11,8 +11,8 @@ every conclusion traces back to evidence.
 
 ## Project status
 
-NetTrace is built milestone by milestone. **Milestones 1 and 2 are complete; milestones
-3-5 have not been started.** This README documents what exists and marks what does not,
+NetTrace is built milestone by milestone. **Milestones 1-3 are complete; milestones 4
+and 5 have not been started.** This README documents what exists and marks what does not,
 because a README that describes planned features in the present tense is a bug report
 waiting to happen.
 
@@ -20,7 +20,7 @@ waiting to happen.
 |---|---|---|
 | 1 | Project skeleton and network simulator | **Complete** |
 | 2 | Versioned investigation context fabric | **Complete** |
-| 3 | Agents, worker and API | Not started |
+| 3 | Agents, worker and API | **Complete** |
 | 4 | Reliability and observability | Not started |
 | 5 | Context quality evaluation | Not started |
 
@@ -30,14 +30,15 @@ What that means concretely today:
   **work and are tested**.
 - The context fabric **works**: evidence normalization, versioned patches, optimistic
   concurrency, replay, diffing, handoff views and compaction, all against real PostgreSQL.
-  `make context-demo` walks a complete worked investigation.
-- Postgres, Alembic, Docker Compose, Jaeger, Prometheus and Grafana **start and are
-  wired up**; the API currently serves only `/healthz`.
-- The worker container **is a labelled placeholder**. It connects to Postgres and
-  heartbeats; the job queue arrives in milestone 3.
-- There are **no agents, no LLM calls and no evaluation numbers yet**. Nothing writes
-  patches except the demo and the tests. Sections below describing agent behaviour are
-  marked as design intent, not shipped behaviour.
+- **A complete investigation runs end to end through the API.** Seven agents, four of them
+  concurrent, orchestrated by LangGraph with PostgreSQL checkpointing; a job queue with
+  expiring leases; crash recovery verified by killing a worker mid-investigation.
+- On the deterministic fake provider, **all six scenarios reach the correct conclusion** -
+  including `noise_only`, which exhausts its rounds and reports that there is no actionable
+  cause.
+- **No reliability instrumentation or evaluation numbers yet.** `/metrics` is not
+  implemented, nothing emits traces, and `eval/results.md` does not exist. Timeouts, retry
+  policy and concurrency limits are milestone 4.
 
 ---
 
@@ -55,8 +56,9 @@ make up
 make migrate
 curl localhost:8000/healthz
 
-# 4. Walk a worked investigation through the context fabric
-make context-demo
+# 4. Run a real investigation through the API
+curl -X POST localhost:8000/investigations   -H 'Content-Type: application/json' -H 'Idempotency-Key: demo-1'   -d '{"incident_path":"nettrace/simulator/data/incidents/bad_config_push-42",
+       "trigger_alarm_id":"alm-820b12557cbb"}'
 ```
 
 Step 2 produces, verbatim:
@@ -76,18 +78,42 @@ Step 3 returns:
 {"status":"ok","database":"up","detail":null}
 ```
 
-Step 4 builds a four-agent investigation, rejects a deliberately stale patch, and prints
-the version history:
+Step 4 returns `202 Accepted` with a queued investigation. A worker claims it within a
+couple of seconds and runs it; `GET /investigations/{id}` then reports:
+
+```json
+{"status": "awaiting_approval", "job_status": "awaiting_approval", "context_version": 7}
+```
+
+and `GET /investigations/{id}/context` carries the conclusion:
 
 ```text
-stale patch rejected as expected: patch expects parent version 1 but the head is 3; rebase and retry
-
-v0    parent=-    system               genesis snapshot
-v1    parent=0    triage               +1 evidence, +1 questions, +1 scope, status=investigating
-v2    parent=1    config_analyst       +1 evidence, +1 hypotheses
-v3    parent=2    kpi_analyst          +1 evidence
-v4    parent=3    hypothesis_ranker    ~1 rescored, -1 questions, status=ranking
+conclusion: bad_config_push at site:BLR-004
+evidence 32, budget left 190077
 ```
+
+which matches `truth.json`. Approving it resumes the graph from its checkpoint:
+
+```bash
+curl -X POST localhost:8000/investigations/{id}/approve   -H 'Content-Type: application/json' -d '{"approved": true}'
+```
+
+### All six scenarios, on the fake provider
+
+| Scenario | Concluded | Confidence | |
+|---|---|---|---|
+| `bad_config_push` | `bad_config_push` at `site:BLR-004` | 0.788 | correct |
+| `link_flapping` | `link_flapping` at `link:LINK-002` | 0.883 | correct |
+| `site_power_failure` | `site_power_failure` at `site:BLR-004` | 0.865 | correct |
+| `capacity_overload` | `capacity_overload` at `cell:BLR-0041` | 0.806 | correct |
+| `expired_certificate` | `expired_certificate` at `core:CORE-03` | 0.898 | correct |
+| `noise_only` | `no_actionable_root_cause` | 0.000 | correct |
+
+Measured at seed 42 with the deterministic fake provider. **This is not an accuracy claim
+about a language model** - the fake recognises evidence signatures and says nothing about how
+a real model performs. It is a regression baseline: a change to the context fabric, the
+handoff ranking or the scorer shows up here as a changed outcome. Milestone 5 reports
+fake-provider and real-provider numbers separately.
 
 ### What the incident actually contains
 
@@ -529,9 +555,15 @@ Debugging never requires asking a model what happened.
 
 ## Known limitations
 
-- **The worker does no work.** It is a labelled placeholder until milestone 3.
-- **No agents, no LLM integration, no evaluation.** Milestones 3-5. Nothing writes context
-  patches today except `make context-demo` and the test suite.
+- **No timeouts, retry policy or concurrency limits.** Milestone 4. A hanging tool call or
+  a flaky provider currently has no bounded failure mode beyond the per-call SDK timeout.
+- **No evaluation numbers.** Milestone 5. `eval/results.md` does not exist, and the
+  six-for-six table above is a fake-provider regression baseline, not a model accuracy claim.
+- **The fake investigator recognises signatures rather than reasoning.** It would be defeated
+  by a scenario it has no rule for, and says nothing about how a real model performs.
+- **The event stream polls.** Up to one second of latency per step and one query per
+  connected client. A LISTEN/NOTIFY push would remove both at the cost of a second mechanism
+  to keep correct.
 - **Token counts in handoff views are estimated**, at four characters per token with a 10%
   safety margin held back. Real tokenization is provider-specific and, for Anthropic,
   needs an API round trip — not something a handoff can afford per evidence item. Milestone
