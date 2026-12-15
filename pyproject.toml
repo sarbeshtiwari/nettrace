@@ -36,6 +36,14 @@ dependencies = [
     "langgraph-checkpoint-postgres~=3.3.0",
     "anthropic~=2.21.0",
     "sse-starlette~=4.0.0",
+    # Milestone 4: metrics, tracing and structured logs. Spans are opened explicitly around
+    # investigations, agent steps, tool queries and model calls rather than by framework
+    # auto-instrumentation: the hierarchy that makes a trace useful here is the investigation's,
+    # not the HTTP request's, and only this code knows which step is which.
+    "prometheus-client~=0.27.0",
+    "opentelemetry-sdk~=1.46.1",
+    "opentelemetry-exporter-otlp-proto-grpc~=1.46.1",
+    "python-json-logger~=4.2.0",
 ]
 
 [project.optional-dependencies]
