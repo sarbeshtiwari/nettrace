@@ -51,9 +51,16 @@ class Settings(BaseSettings):
     llm_provider: str = "fake"
     anthropic_api_key: str = ""
 
-    # --- observability (wired in milestone 4) ------------------------------------------
+    # --- observability ---------------------------------------------------------------
     otel_exporter_otlp_endpoint: str = ""
     otel_service_name: str = "nettrace"
+    #: JSON logs by default, because that is what a log shipper can query. Set false at a
+    #: terminal: a developer who cannot read their own logs writes fewer of them.
+    log_json: bool = True
+    #: Port the worker exposes its own metrics on. The worker does most of the work, so most
+    #: of the interesting metrics are in its process and nowhere else - a single scrape of
+    #: the API would leave every agent panel on the dashboard permanently empty.
+    worker_metrics_port: int = 9100
 
     @field_validator("log_level")
     @classmethod
