@@ -11,17 +11,17 @@ every conclusion traces back to evidence.
 
 ## Project status
 
-NetTrace is built milestone by milestone. **Milestones 1-3 are complete; milestones 4
-and 5 have not been started.** This README documents what exists and marks what does not,
-because a README that describes planned features in the present tense is a bug report
-waiting to happen.
+NetTrace is built milestone by milestone. **Milestones 1-4 are complete; milestone 5 has
+not been started.** This README documents what exists and marks what does not, because a
+README that describes planned features in the present tense is a bug report waiting to
+happen.
 
 | # | Milestone | Status |
 |---|---|---|
 | 1 | Project skeleton and network simulator | **Complete** |
 | 2 | Versioned investigation context fabric | **Complete** |
 | 3 | Agents, worker and API | **Complete** |
-| 4 | Reliability and observability | Not started |
+| 4 | Reliability and observability | **Complete** |
 | 5 | Context quality evaluation | Not started |
 
 What that means concretely today:
@@ -36,9 +36,13 @@ What that means concretely today:
 - On the deterministic fake provider, **all six scenarios reach the correct conclusion** -
   including `noise_only`, which exhausts its rounds and reports that there is no actionable
   cause.
-- **No reliability instrumentation or evaluation numbers yet.** `/metrics` is not
-  implemented, nothing emits traces, and `eval/results.md` does not exist. Timeouts, retry
-  policy and concurrency limits are milestone 4.
+- **Failures are bounded and visible.** Retries with full jitter, per-operation timeouts
+  and an investigation wall-clock budget, per-resource concurrency limits with a bounded
+  acquire, Prometheus metrics from both the API and the worker, OpenTelemetry traces to
+  Jaeger, and structured JSON logs carrying the trace id. A hanging tool leaves a recorded
+  gap rather than a hung investigation.
+- **No evaluation numbers yet.** `eval/results.md` does not exist, and no accuracy figure
+  appears anywhere in this repository until a real run produces one. That is milestone 5.
 
 ---
 
@@ -152,15 +156,38 @@ make incident SCENARIO=bad_config_push SEED=42
 diff -r /tmp/run1 nettrace/simulator/data/incidents/bad_config_push-42 && echo "byte identical"
 ```
 
+### Observability, from a real run
+
+With the stack up, a completed investigation produces a trace, metrics and logs. These
+figures come from an actual run against `site_power_failure-42`, not from a design document:
+
+```bash
+# The span tree. One investigation, seven agent steps, their tool and model calls.
+curl -s "http://localhost:16686/api/traces?service=nettrace-worker&limit=1" | jq '
+  .data[0].spans | group_by(.operationName) | map({(.[0].operationName): length}) | add'
+# => { "agent_step": 7, "investigation": 1, "llm_call": 7, "tool_call": 4 }
+
+# Agent metrics live in the worker's registry.
+curl -s http://localhost:9100/metrics | grep '^nettrace_agent_steps_total'
+# => nettrace_agent_steps_total{agent="triage",status="ok"} 1.0   ... (seven agents)
+
+# Queue depth is read by the API at scrape time, because it belongs to the database.
+curl -s http://localhost:8000/metrics | grep '^nettrace_queue_depth'
+
+# Both scrape targets, as Prometheus sees them.
+curl -s 'http://localhost:9090/api/v1/targets?state=active' | jq -r '
+  .data.activeTargets[] | "\(.labels.job) \(.health)"'
+# => nettrace-api up / nettrace-worker up / prometheus up
+```
+
+The Grafana dashboard is provisioned from `docker/grafana/dashboards/nettrace.json` and
+appears under the **NetTrace** folder at <http://localhost:3000> on first start.
+
 ### Not yet available
 
-- **Jaeger trace of an investigation** — milestone 4. The Jaeger UI starts at
-  <http://localhost:16686> but nothing emits spans yet.
 - **Evaluation results table** — milestone 5. `eval/results.md` does not exist, and no
   accuracy numbers are quoted anywhere in this repository until it is produced by a real
   run.
-- **Prometheus metrics** — milestone 4. The `nettrace-api` scrape target is configured and
-  currently reports `down`, which is accurate: `/metrics` is not implemented.
 
 ---
 
@@ -212,12 +239,12 @@ worker's job queue and the investigation API are milestone 3.
 | ORM | SQLAlchemy 2 (async) |
 | Migrations | Alembic |
 | Database | PostgreSQL 16 |
-| Agent orchestration | LangGraph *(milestone 3)* |
-| LLM provider | Anthropic, plus a deterministic fake *(milestone 3)* |
+| Agent orchestration | LangGraph |
+| LLM provider | Anthropic, plus a deterministic fake |
 | Graph topology | NetworkX |
 | KPI storage | Parquet (long format) |
-| Tracing | OpenTelemetry → Jaeger *(milestone 4)* |
-| Metrics | Prometheus → Grafana *(milestone 4)* |
+| Tracing | OpenTelemetry → Jaeger |
+| Metrics | Prometheus → Grafana |
 | Containers | Docker Compose |
 | CI | GitHub Actions |
 | Quality | Ruff, mypy (strict), pytest, Hypothesis |
@@ -490,10 +517,28 @@ the active set, so archiving reclaims exactly what was scarce. Three categories 
 compacted — evidence cited by a hypothesis, configuration changes and topology facts (one
 row can explain a whole incident), and existing summaries.
 
-### How resume works *(design intent — milestone 3)*
+### How resume works
 
-PostgreSQL checkpoints, worker leases, heartbeats and recovery. **Not yet built**; this
-section will be written when the code exists.
+Three mechanisms, each covering what the others cannot.
+
+**The checkpoint** is LangGraph's, in PostgreSQL, keyed by the investigation id as the thread
+id. Resuming means handing the same id back: the graph picks up at the node it stopped on
+rather than re-running every agent and producing a second investigation of the same incident.
+
+**The lease** is what makes a crash recoverable. A worker claims a job with
+`FOR UPDATE SKIP LOCKED` and holds it by heartbeating; if the process dies the lease lapses
+and another worker claims the job and resumes it. The heartbeat is an interlock rather than a
+liveness ping - a refused renewal means somebody else already reclaimed the job, and the
+investigation is cancelled immediately, because two workers inside one investigation would
+each apply patches the other cannot see.
+
+**The context fabric** is the durable artefact. Even if the checkpoint were lost entirely, the
+version history in `context_versions` replays to the same head, and the step records in
+`agent_steps` say what each agent did. The checkpoint makes resuming cheap; the context makes
+it possible.
+
+Verified rather than asserted: `tests/component/test_worker_recovery.py` cancels a worker
+mid-investigation, expires its lease, and checks that a second worker finishes the run.
 
 ---
 
@@ -528,6 +573,24 @@ make down          # stop (keeps the postgres volume)
 Requires Python 3.12, Docker and GNU Make. On Windows, `make` is available via
 `winget install ezwinports.make`.
 
+### Reliability and observability in one page
+
+| Concern | Mechanism | Where |
+|---|---|---|
+| Transient provider failure | Exponential backoff with **full jitter**, `Retry-After` honoured up to 30s, retryable/terminal classification | `runtime/retries.py` |
+| A tool that hangs | Per-operation timeout returning an `Attempted` **result**, not an exception; the gap becomes `DERIVED` evidence at confidence 0.5 | `runtime/timeouts.py` |
+| An investigation that drags | Wall-clock budget checked **between steps**, shrinking each step's timeout to what remains | `runtime/timeouts.py` |
+| Too much concurrency | Per-resource semaphores with a **bounded acquire** that raises rather than hangs | `runtime/semaphores.py` |
+| Too much work | Queue depth cap → `429` with `Retry-After`, counted by reason | `runtime/queue.py` |
+| A dead worker | Expiring lease, heartbeat interlock, resume from the LangGraph checkpoint | `runtime/worker.py` |
+| "What is it doing?" | `investigation → agent_step → tool_call / llm_call` spans | `telemetry/tracing.py` |
+| "How is it doing?" | Private Prometheus registry, low-cardinality labels, one `record_step` entry point | `telemetry/metrics.py` |
+| "Why did that happen?" | JSON logs carrying `trace_id`, `investigation_id`, `context_version`, `agent` | `telemetry/logging.py` |
+
+Each one is exercised by a chaos test in `tests/component/test_chaos.py` that injects the
+failure into a real investigation and asserts on what the investigation **concluded and
+recorded** — not on which function was called.
+
 ### Service endpoints
 
 | Service | URL |
@@ -555,8 +618,6 @@ Debugging never requires asking a model what happened.
 
 ## Known limitations
 
-- **No timeouts, retry policy or concurrency limits.** Milestone 4. A hanging tool call or
-  a flaky provider currently has no bounded failure mode beyond the per-call SDK timeout.
 - **No evaluation numbers.** Milestone 5. `eval/results.md` does not exist, and the
   six-for-six table above is a fake-provider regression baseline, not a model accuracy claim.
 - **The fake investigator recognises signatures rather than reasoning.** It would be defeated
@@ -573,8 +634,16 @@ Debugging never requires asking a model what happened.
   that ran for days would accumulate an archive nothing prunes.
 - **Replay recomputes the head from genesis on every read.** Correct and cheap at a couple
   of dozen patches per investigation; it would need snapshot caching at a different scale.
-- **`/metrics` is not implemented**, so the Prometheus scrape target reports down.
-- **No Grafana dashboard JSON yet** — the provisioning directory is in place and empty.
+- **Each process keeps its own metrics registry.** Prometheus scrapes the API and the
+  worker separately, labelled by `component`. Scaling past one worker is a service-discovery
+  problem; aggregating registries inside the application would mean inventing numbers.
+- **The wall-clock budget is checked between agent steps**, so one step can overrun it by up
+  to its own timeout. Enforcing it from outside would cancel an investigation mid-patch and
+  tell an operator nothing about where the time went.
+- **No Prometheus alerting rules.** The dashboard charts the signals an alert would fire on -
+  queue growth, failure rate, timeouts, capacity rejections - but nothing fires.
+- **Token counts reported in metrics are the estimates the handoff produced**, not provider
+  figures, for the same reason the handoff estimates them.
 - **All 20 sites share the `BLR` prefix.** A single metro region keeps cell identifiers
   unambiguous (a cell code is always a site code plus one digit) at the cost of geographic
   variety.

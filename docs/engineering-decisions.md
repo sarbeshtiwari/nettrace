@@ -716,13 +716,255 @@ exists for that; CI runs no worker container.
 
 ---
 
+## Milestone 4 - reliability and observability
+
+### Full jitter, not a fixed backoff schedule
+
+Four analysts hit the provider at the same instant. If they all back off by the same computed
+delay they retry at the same instant too, and the burst that caused the rate limit reproduces
+itself on every round - each one synchronised more tightly than the last. The delay is drawn
+from `[0, ceiling]` instead, which spreads them and costs on average half the wait.
+
+When a response carries `Retry-After`, that ceiling comes from the server rather than from a
+schedule invented on the client - but jitter is still applied on top, so simultaneous callers
+do not resynchronise on the server's number either. An unreasonable hint is capped at
+`MAX_HONOURED_RETRY_AFTER` (30s): a server asking for five minutes is saying "not now", and
+waiting that long inside one agent step would spend the investigation's whole budget on
+sleeping.
+
+Backoff is asserted statistically in the tests, not exactly. A test pinning an exact delay
+would be asserting the absence of the property the code exists to provide.
+
+### Only retryable failures are retried, and the terminal ones are raised unwrapped
+
+A 429 retried is correct. A 400 retried produces the same 400, three times, for three times
+the cost - the request itself is wrong, and no amount of waiting changes it. `LLMError`
+carries its own classification; timeouts and connection failures from elsewhere in the stack
+are retryable for the same reason, that nothing about the request is wrong and the attempt
+simply did not land.
+
+A terminal error propagates **unwrapped** rather than inside `RetriesExhaustedError`. A caller
+that handles `LLMError` should not have to unwrap a retry error to find it.
+
+Invalid *output* is deliberately outside this policy. The structured-output path already made
+one repair attempt, and a model that misunderstood the task returns the same wrong shape
+however many times it is asked. Retrying it would spend tokens to get the same answer, so it
+is counted separately - `nettrace_invalid_output_total` - because it is a prompt problem, not
+a transport problem, and the two need different responses.
+
+### Two timeout layers, because they answer different questions
+
+Per-operation timeouts bound one tool call, one model call, one agent step. A wall-clock
+budget bounds the whole investigation, and the per-operation limits cannot substitute for it:
+three rounds of seven agents each retrying twice, every one finishing just inside its own
+limit, is a perfectly healthy-looking investigation that took twenty minutes.
+
+The defaults nest - tool 20s < llm 120s < step 180s < investigation 900s - and a test asserts
+that ordering, because a layer that is not larger than what it contains never fires.
+
+### A timeout is a result, not only an error
+
+`collect_with_timeout` returns what the operation produced *or* a description of why it
+produced nothing. That shape exists because the real failure here is silent absence: an
+investigation whose KPI query hung and returned nothing would conclude from the alarms alone,
+at full confidence, having never noticed a whole source was missing. Instead the analyst
+receives a `DERIVED` evidence record saying the source could not be read, at confidence 0.5 -
+the only thing it establishes is its own failure - and the step is reported as `missing_data`
+rather than `ok`.
+
+That is the same overconfidence the simulator's data gaps exist to probe, arriving by a
+different route, and it is defended against the same way: by making the absence visible to the
+agent that has to reason around it.
+
+`asyncio.CancelledError` is explicitly not caught. Cancellation means the investigation is
+being torn down - a lost lease, a shutdown - and swallowing it would keep work running that
+the runtime has already decided to stop, which is precisely the two-workers-one-investigation
+failure the lease exists to prevent.
+
+### The wall clock is checked between steps, not enforced from outside
+
+A single outer timeout would cancel an investigation mid-patch, leaving a transaction to roll
+back and telling an operator nothing about where the time went. Checking between steps stops
+cleanly: the context is at a coherent version, every completed step is recorded, and the job
+fails with a reason.
+
+The budget also *shrinks* each operation's timeout to fit what remains. A step given 180
+seconds when 20 remain would overrun the investigation budget by 160; handing it the smaller
+figure turns that into a clean recorded timeout inside the step's own limit.
+
+The budget starts when the worker starts the run, not when the request arrived. Queue time is
+a capacity problem, and charging it to the investigation would make a backlog look like a slow
+agent.
+
+### Acquiring a concurrency slot has a deadline
+
+A plain `async with semaphore` waits forever, which converts a capacity problem into a hang:
+the investigation does not fail, it simply never finishes, and its wall-clock budget is spent
+queueing rather than working. A bounded acquire turns that into a `CapacityError` - a recorded
+gap with a reason attached, which an operator can act on and a report can admit to.
+
+Limits are per resource rather than global, because the resources genuinely differ: a KPI
+query decodes Parquet and is CPU-bound, while alarm, log and config queries read small JSON
+files. One shared limit would either throttle the cheap sources to protect the expensive one,
+or be set so high it protects nothing. The limiters are held on the dependencies rather than
+as module globals, so a chaos test can construct a tight limit and observe the rejection
+instead of inheriting whatever the last test left behind - and the semaphore itself is created
+lazily, because it binds to the running event loop and building it at import time would tie it
+to a loop that no longer exists by the time tests run.
+
+### Metrics use a private registry and deliberately low-cardinality labels
+
+The registry is this project's own, not `prometheus_client`'s global default. The default is
+populated by whatever else happens to be imported, and a test asserting on a counter should
+not be reading a value some other library incremented.
+
+Agent name and scenario are bounded sets. Investigation id is not, and labelling by it would
+give Prometheus a new time series per investigation - which is how a metrics backend is taken
+down by its own instrumentation. Per-investigation detail belongs in traces and in
+`agent_steps`, both of which are built for high cardinality.
+
+Token usage is a histogram rather than a counter: a total says what was spent, a distribution
+says whether one investigation in twenty costs twenty times the rest, which is the question
+that leads somewhere.
+
+`record_step` is a single entry point rather than scattered increments, so a step cannot be
+counted in the duration histogram and missed in the status counter - which is how a dashboard
+ends up disagreeing with itself and costing an investigation of its own.
+
+### Both processes are scraped, because a registry belongs to a process
+
+The first implementation served `/metrics` only from the API. It answered, Prometheus reported
+the target `up`, and every agent panel on the dashboard was empty: agent latency, tokens,
+retries and timeouts are all recorded in the *worker*, which has no HTTP listener. A metrics
+endpoint that reports nothing is worse than none, because it looks like a healthy system.
+
+The worker now serves its own registry on `worker_metrics_port` through
+`prometheus_client.start_http_server` - a small server on its own thread rather than a web
+framework - and Prometheus scrapes both, labelling each job with `component`.
+
+Queue depth is read by the API at scrape time rather than published by a worker. It is a
+property of the database, not of any process, and sampling it in each worker's poll loop would
+give as many differing answers as there are workers. Because both processes *define* every
+metric, the one that does not own a gauge exports it as a constant zero - so the dashboard
+filters those two panels by `component` rather than summing, which would average the real
+value with a zero.
+
+A database failure must not take `/metrics` down with it. Losing visibility at the exact
+moment something is wrong is the worst possible time, and the counters do not depend on the
+database to be accurate, so the queue-depth sample is best-effort and the rest of the registry
+is served regardless.
+
+### The content type has to match the body
+
+`generate_latest` emits the plain-text exposition format. The first version paired it with the
+*OpenMetrics* content type, which promises a trailing `# EOF` that is not there - a strict
+scraper rejects that and a lenient one accepts it, making it exactly the kind of bug that
+surfaces only once the monitoring is relied upon.
+
+### The span hierarchy mirrors how the work is organised
+
+```text
+investigation
+  agent_step (triage)
+    llm_call
+  agent_step (kpi_analyst)      <- these four are siblings and genuinely concurrent
+    tool_call
+    llm_call
+  agent_step (hypothesis_ranker)
+```
+
+That shape is the point. A flat log says a KPI analyst took nine seconds; a trace says eight of
+them were one tool call, and that the four analysts really did overlap rather than queueing
+behind a lock. Both of those were actual bugs in this project, and the second - four agents
+sharing a session, so a row lock serialised what was meant to be concurrent - is invisible in
+logs and obvious in a trace.
+
+Verified rather than asserted: a real run against the compose stack produced a 19-span trace
+with one `investigation`, seven `agent_step`, seven `llm_call` and four `tool_call` spans,
+parented exactly as above.
+
+### Tracing degrades rather than fails
+
+With no exporter configured the SDK records into a no-op and nothing breaks, so a developer
+without a Jaeger container runs the same code path as production. Making telemetry a hard
+dependency would mean an observability outage became an investigation outage. `configure_tracing`
+is idempotent for the same reason a duplicate handler is a bug: two providers would feed the
+collector duplicate spans.
+
+### Instrumentation lives in one wrapper, not in each node
+
+Spans, log context and metric observations are applied in `_run_and_apply`, which every agent
+node goes through, rather than at each node. An agent whose steps are missing from the
+dashboard because somebody forgot a decorator is a monitoring gap that looks exactly like an
+agent that never ran.
+
+The same reasoning puts the worker's lifecycle gauges in a wrapper around the run: every exit
+path then passes through one `finally`, including the lease-lost path, which returns by
+raising. A gauge that only decrements on the happy path drifts upwards until it is useless,
+and the drift looks exactly like a load problem.
+
+### Logs carry the trace id and the investigation context
+
+That single field is what makes logs and traces one system rather than two: a slow
+investigation found in Grafana is opened in Jaeger by its trace id, and a suspicious span is
+explained by the lines sharing it. Without it the two are joined by timestamp and hope.
+
+The context travels in a `ContextVar` rather than through every signature. A line emitted three
+frames deep inside a tool should still carry the investigation it belongs to, and threading
+that through every function would be noise that goes stale the first time somebody adds a
+helper. Nested contexts merge rather than replace, so an agent's context does not erase the
+investigation's.
+
+One consequence worth knowing: the filter rides on the *handler*, so a test reading records
+through pytest's capture handler has to install the filter there too. A logger-level filter
+would not work - it only sees records created by that logger, not ones propagated from its
+children, which is every record this project emits.
+
+### Rebase attempts must exceed the number of concurrent writers
+
+A chaos test with eight concurrent writers failed against `_REBASE_ATTEMPTS = 4`. Four analysts
+means a patch can lose three races before winning, which four attempts covers *exactly*, with
+no margin for the orchestrator or the ranker writing alongside them. It is now 8, which costs
+nothing when there is no contention because the retries only happen when a patch is rejected.
+
+The same test establishes the property the whole versioning scheme exists for: eight patches
+all built against v0 and applied at once end up as versions 1-8, contiguous and unique. A gap
+would mean a patch was applied and lost; a duplicate would mean two writers believed they owned
+the same version.
+
+### Two test premises that were wrong, and what they revealed
+
+* **"A patch declaring a parent that never existed keeps losing."** It does not - rebasing is
+  content-preserving, so it is rewritten onto the real head and applies on the second attempt.
+  That bounds what `parent_version` is *for*: it detects that the head moved, it is not an
+  authorisation check. The protection against a genuinely conflicting write is the composite
+  primary key.
+* **"A step's retry error names what failed."** It did not - `RetriesExhaustedError` said "gave
+  up after 3 attempts" with no subject, which in a step's `detail` field tells an operator
+  nothing about which call gave up. It now carries the description.
+
+### Chaos tests assert on conclusions, not on calls
+
+Each injects one failure into a genuine run against PostgreSQL and asserts on what the
+investigation *concluded and recorded*: a hanging KPI source leaves a recorded gap and the
+other three analysts finish; a provider returning 503 twice recovers and the step reports two
+retries; a provider that never recovers degrades one analyst while the run still concludes from
+the remaining three; a saturated limiter reports a provider error rather than hanging. Worker
+termination and duplicate submissions are failure injection too, and they stay in
+`test_worker_recovery.py` and `test_investigation_api.py` rather than being asserted twice.
+
+---
+
 ## Known limitations
 
 Carried in the README under *Known limitations* and kept in sync with it. The short version:
-the worker does no work, there are no agents or evaluation numbers yet, `/metrics` is
-unimplemented, all sites share one metro prefix, and site adjacency is a ring. From
-milestone 2: handoff token counts are estimated rather than measured, compaction grows
-stored context in exchange for prompt space, and replay recomputes the head from genesis
-on every read. From milestone 3: there is no timeout, retry policy or concurrency limit
-yet - those are milestone 4 - and the fake investigator recognises evidence signatures
-rather than reasoning, so its accuracy says nothing about a real model's.
+there are no evaluation numbers yet, all sites share one metro prefix, and site adjacency is a
+ring. From milestone 2: handoff token counts are estimated rather than measured, compaction
+grows stored context in exchange for prompt space, and replay recomputes the head from genesis
+on every read. From milestone 3: the fake investigator recognises evidence signatures rather
+than reasoning, so its accuracy says nothing about a real model's, and the event stream polls.
+From milestone 4: each process keeps its own metrics registry, so scaling past one worker needs
+service discovery rather than application-side aggregation; the wall-clock budget is checked
+between steps, so a single step can overrun it by up to its own timeout; and there are no
+Prometheus alerting rules - the dashboard shows the signals an alert would fire on, but nothing
+fires.
