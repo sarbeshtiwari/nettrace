@@ -152,9 +152,8 @@ async def run(context: InvestigationContext, deps: AgentDeps) -> AgentResult:
         "to be about, and open questions for anything material the data does not answer."
     )
 
-    output, usage, status, detail, repaired = await ask_model(
-        deps, agent=NAME, system=SYSTEM, prompt=prompt, schema=TriageOutput
-    )
+    outcome = await ask_model(deps, agent=NAME, system=SYSTEM, prompt=prompt, schema=TriageOutput)
+    output, usage = outcome.value, outcome.usage
 
     if output is None:
         # The scope still has to be set, or no analyst has anything to look at. Falling back
@@ -170,10 +169,12 @@ async def run(context: InvestigationContext, deps: AgentDeps) -> AgentResult:
                 set_status=InvestigationStatus.INVESTIGATING,
                 tokens_spent=usage.total,
             ),
-            status=status,
+            status=outcome.status,
             usage=usage,
-            detail=detail,
-            repaired=repaired,
+            detail=outcome.detail,
+            repaired=outcome.repaired,
+            retries=outcome.retries,
+            timed_out=outcome.timed_out,
         )
 
     # Keep only entities that exist. A model naming a plausible-looking but absent entity
@@ -203,5 +204,6 @@ async def run(context: InvestigationContext, deps: AgentDeps) -> AgentResult:
         status=AgentStatus.OK,
         usage=usage,
         phantom_references=phantom,
-        repaired=repaired,
+        repaired=outcome.repaired,
+        retries=outcome.retries,
     )

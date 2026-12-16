@@ -42,12 +42,17 @@ from nettrace.graph.agents.base import (
     build_questions,
     empty_patch,
     make_handoff,
+    missing_evidence,
     render_view,
     resolve_evidence_ids,
     stable_digest,
 )
 from nettrace.graph.agents.schemas import AnalystOutput, ProposedHypothesis
+from nettrace.runtime.semaphores import CapacityError
+from nettrace.runtime.timeouts import collect_with_timeout
 from nettrace.simulator.records import LogLevel, Metric
+from nettrace.telemetry import metrics
+from nettrace.telemetry.tracing import tool_span
 from nettrace.tools import alarms as alarm_tools
 from nettrace.tools import config as config_tools
 from nettrace.tools import kpis as kpi_tools
@@ -76,6 +81,12 @@ class AnalystSpec:
     guidance: str
     preferred_sources: frozenset[EvidenceSource]
     collect: Collector
+    #: Which concurrency limiter this analyst's queries contend for. Declared per spec
+    #: because the resources genuinely differ: a KPI query decodes Parquet and is CPU-bound,
+    #: while alarm, log and config queries read small JSON files. One shared limit would
+    #: either throttle the cheap sources to protect the expensive one, or be set so high it
+    #: protects nothing.
+    resource: str = "records"
 
 
 def _scope(context: InvestigationContext, deps: AgentDeps) -> list[str]:
@@ -244,6 +255,7 @@ SPECS: Final[dict[str, AnalystSpec]] = {
         ),
         preferred_sources=frozenset({EvidenceSource.KPI}),
         collect=_collect_kpis,
+        resource="kpi",
     ),
     "config_analyst": AnalystSpec(
         name="config_analyst",
@@ -353,7 +365,48 @@ async def run_analyst(
     deps: AgentDeps,
 ) -> AgentResult:
     """Run one analyst against *context*."""
-    collected = await spec.collect(context, deps)
+    # Collection is bounded and allowed to fail. A tool that hangs must not hang the
+    # investigation: it records that the source could not be read, and the analyst reasons
+    # over the gap it knows about rather than over an absence it never noticed.
+    limiter = deps.limits.for_resource(spec.resource)
+
+    async def collect() -> list[Evidence]:
+        try:
+            async with limiter.hold():
+                with tool_span(f"{spec.name}.collect", entity_count=len(_scope(context, deps))):
+                    return await spec.collect(context, deps)
+        except CapacityError:
+            # Counted here rather than inside the limiter so the figure reflects callers that
+            # actually gave up, not every contended acquire. Re-raised so the attempt records
+            # the gap - a saturated limiter and a hung tool are both "this source could not
+            # be read", and the analyst handles them identically.
+            metrics.capacity_rejections_total.labels(resource=spec.resource).inc()
+            raise
+
+    attempt = await collect_with_timeout(
+        collect,
+        timeout_seconds=deps.bounded(deps.timeouts.tool),
+        description=f"{spec.name} evidence collection",
+    )
+
+    if attempt.succeeded and attempt.value is not None:
+        collected = attempt.value
+        collection_failure = None
+    else:
+        if attempt.timed_out:
+            metrics.timeouts_total.labels(kind="tool_call").inc()
+        collection_failure = attempt.failure
+        collected = [
+            missing_evidence(
+                source=next(iter(spec.preferred_sources)).value
+                if spec.preferred_sources
+                else spec.name,
+                entity=context.scope_entities[0] if context.scope_entities else "core:CORE-01",
+                observed_at=deps.incident_start,
+                reason=attempt.failure or "unknown",
+                produced_by=spec.name,
+            )
+        ]
 
     view = make_handoff(
         context,
@@ -369,9 +422,10 @@ async def run_analyst(
         f"Now {spec.task}."
     )
 
-    output, usage, status, detail, repaired = await ask_model(
+    outcome = await ask_model(
         deps, agent=spec.name, system=_system_prompt(spec), prompt=prompt, schema=AnalystOutput
     )
+    output, usage = outcome.value, outcome.usage
 
     if output is None:
         # The evidence this analyst collected is still worth keeping. It was produced by
@@ -387,10 +441,12 @@ async def run_analyst(
             )
             if collected
             else empty_patch(context, author=spec.name, usage=usage),
-            status=status,
+            status=outcome.status,
             usage=usage,
-            detail=detail,
-            repaired=repaired,
+            detail=outcome.detail,
+            repaired=outcome.repaired,
+            retries=outcome.retries,
+            timed_out=outcome.timed_out or attempt.timed_out,
         )
 
     hypotheses, hypothesis_phantom = _to_hypotheses(
@@ -412,10 +468,16 @@ async def run_analyst(
             ),
             tokens_spent=usage.total,
         ),
-        status=AgentStatus.OK,
+        # A collection failure does not fail the step - the analyst still reasoned, over a
+        # context that now records the gap - but it is reported so the step is not read as
+        # a clean run.
+        status=AgentStatus.MISSING_DATA if collection_failure else AgentStatus.OK,
         usage=usage,
+        detail=collection_failure,
         phantom_references=tuple(dict.fromkeys((*hypothesis_phantom, *relevant_phantom))),
-        repaired=repaired,
+        repaired=outcome.repaired,
+        retries=outcome.retries,
+        timed_out=attempt.timed_out,
     )
 
 

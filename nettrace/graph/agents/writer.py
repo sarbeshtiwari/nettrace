@@ -150,9 +150,8 @@ async def run(
         "Write the report."
     )
 
-    output, usage, status, detail, repaired = await ask_model(
-        deps, agent=NAME, system=SYSTEM, prompt=prompt, schema=ReportOutput
-    )
+    outcome = await ask_model(deps, agent=NAME, system=SYSTEM, prompt=prompt, schema=ReportOutput)
+    output, usage = outcome.value, outcome.usage
 
     if output is None:
         # Without a report the investigation still has a conclusion - the scorer produced
@@ -160,10 +159,12 @@ async def run(
         return (
             AgentResult(
                 patch=empty_patch(context, author=NAME, usage=usage),
-                status=status,
+                status=outcome.status,
                 usage=usage,
-                detail=detail,
-                repaired=repaired,
+                detail=outcome.detail,
+                repaired=outcome.repaired,
+                retries=outcome.retries,
+                timed_out=outcome.timed_out,
             ),
             None,
         )
@@ -186,7 +187,8 @@ async def run(
             ),
             status=AgentStatus.OK,
             usage=usage,
-            repaired=repaired,
+            repaired=outcome.repaired,
+            retries=outcome.retries,
         ),
         output,
     )

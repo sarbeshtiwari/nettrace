@@ -112,9 +112,8 @@ async def run(
         "and the evidence that argues against it."
     )
 
-    output, usage, status, detail, repaired = await ask_model(
-        deps, agent=NAME, system=SYSTEM, prompt=prompt, schema=RankerOutput
-    )
+    outcome = await ask_model(deps, agent=NAME, system=SYSTEM, prompt=prompt, schema=RankerOutput)
+    output, usage = outcome.value, outcome.usage
 
     if output is None:
         # Score what the analysts already attached. The ranking is weaker without the
@@ -129,10 +128,12 @@ async def run(
         return (
             AgentResult(
                 patch=empty_patch(context, author=NAME, usage=usage),
-                status=status,
+                status=outcome.status,
                 usage=usage,
-                detail=detail,
-                repaired=repaired,
+                detail=outcome.detail,
+                repaired=outcome.repaired,
+                retries=outcome.retries,
+                timed_out=outcome.timed_out,
             ),
             ranking,
         )
@@ -207,7 +208,8 @@ async def run(
             status=AgentStatus.OK,
             usage=usage,
             phantom_references=tuple(dict.fromkeys(phantom)),
-            repaired=repaired,
+            repaired=outcome.repaired,
+            retries=outcome.retries,
         ),
         ranking,
     )

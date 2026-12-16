@@ -31,7 +31,7 @@ import logging
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any, Final
 
@@ -52,6 +52,12 @@ from nettrace.graph.scoring import (
 )
 from nettrace.graph.state import InvestigationState, StepRecord
 from nettrace.llm.base import LLMProvider
+from nettrace.runtime.retries import RetryPolicy
+from nettrace.runtime.semaphores import ConcurrencyLimits
+from nettrace.runtime.timeouts import Timeouts, WallClock
+from nettrace.telemetry import metrics
+from nettrace.telemetry.logging import event, log_context
+from nettrace.telemetry.tracing import agent_span, record_agent_outcome
 from nettrace.tools.source import IncidentSource
 
 logger = logging.getLogger(__name__)
@@ -61,7 +67,13 @@ logger = logging.getLogger(__name__)
 MAX_ROUNDS: Final = 3
 
 #: Attempts to apply a patch that keeps losing the race to concurrent writers.
-_REBASE_ATTEMPTS: Final = 4
+#:
+#: Must exceed the number of concurrent writers, not merely equal it. Four analysts means a
+#: patch can lose three races before winning - which four attempts covers exactly, with no
+#: margin for the orchestrator or the ranker writing alongside them. Doubling it costs
+#: nothing when there is no contention, because the retries only happen when a patch is
+#: actually rejected.
+_REBASE_ATTEMPTS: Final = 8
 
 #: The four analysts, run concurrently.
 ANALYST_NAMES: Final = ("alarm_analyst", "log_analyst", "kpi_analyst", "config_analyst")
@@ -90,6 +102,16 @@ class OrchestratorDeps:
     thresholds: ScoringThresholds | None = None
     handoff_budget: int = 4000
 
+    timeouts: Timeouts = field(default_factory=Timeouts)
+    #: Shared across every agent in the process, not per investigation. The resource being
+    #: protected is the provider and the file system, and those do not care which
+    #: investigation is queueing for them.
+    limits: ConcurrencyLimits = field(default_factory=ConcurrencyLimits)
+    retry_policy: RetryPolicy = field(default_factory=RetryPolicy)
+    #: Set per investigation by the worker. ``None`` means no wall-clock budget, which is
+    #: only appropriate in tests.
+    clock: WallClock | None = None
+
     def agent_deps(self) -> AgentDeps:
         return AgentDeps(
             source=self.source,
@@ -97,7 +119,20 @@ class OrchestratorDeps:
             graph=self.graph,
             incident_start=self.incident_start,
             handoff_budget=self.handoff_budget,
+            timeouts=self.timeouts,
+            limits=self.limits,
+            retry_policy=self.retry_policy,
+            clock=self.clock,
         )
+
+    def with_clock(self, clock: WallClock) -> OrchestratorDeps:
+        """A copy bound to one investigation's wall-clock budget.
+
+        The limits and the retry policy are shared by reference on purpose: they are
+        process-wide resources, and copying them per investigation would hand every
+        investigation its own four provider slots, which is the opposite of a limit.
+        """
+        return replace(self, clock=clock)
 
 
 async def read_head(deps: OrchestratorDeps, investigation_id: str) -> InvestigationContext:
@@ -126,6 +161,7 @@ async def apply_with_rebase(deps: OrchestratorDeps, patch: ContextPatch) -> Inve
             async with deps.session_factory() as session:
                 return await ContextService(session).apply_patch(attempt)
         except StaleContextPatchError as exc:
+            metrics.stale_patches_total.labels(author=attempt.author).inc()
             logger.debug(
                 "%s patch rebasing from v%s onto v%s",
                 attempt.author,
@@ -159,6 +195,8 @@ def _step(
         detail=result.detail,
         phantom_references=list(result.phantom_references),
         repaired=result.repaired,
+        retries=result.retries,
+        timed_out=result.timed_out,
         duration_ms=int((time.perf_counter() - started) * 1000),
     )
 
@@ -174,21 +212,73 @@ async def _run_and_apply(
 
     The head is re-read rather than taken from the state, because concurrent analysts move
     it. The state's version is a resume pointer, not a lock.
+
+    Every step is wrapped in a span, a log context and a metric observation. Doing it here
+    rather than in each node means a new agent is instrumented by construction - an agent
+    whose steps are missing from the dashboard because somebody forgot the decorator is a
+    monitoring gap that looks exactly like an agent that never ran.
     """
     started = time.perf_counter()
+
+    # Checked before the step rather than after: starting an agent with no budget left
+    # spends a model call to produce a result nothing will use.
+    if deps.clock is not None:
+        deps.clock.check()
+
     head = await read_head(deps, state["investigation_id"])
-    result = await run(head, deps.agent_deps())
-    updated = await apply_with_rebase(deps, result.patch)
-    return (
-        _step(
+
+    with (
+        log_context(agent=agent, context_version=head.version),
+        agent_span(
+            agent,
+            context_version_in=head.version,
+            round_number=head.round_number,
+        ) as span,
+    ):
+        result = await run(head, deps.agent_deps())
+        updated = await apply_with_rebase(deps, result.patch)
+
+        step = _step(
             result,
             agent=agent,
             version_in=head.version,
             version_out=updated.version,
             started=started,
-        ),
-        updated,
+        )
+        record_agent_outcome(
+            span,
+            status=step["status"],
+            context_version_out=updated.version,
+            input_tokens=step["input_tokens"],
+            output_tokens=step["output_tokens"],
+            retries=step["retries"],
+            timed_out=step["timed_out"],
+            repaired=step["repaired"],
+            phantom_references=len(step["phantom_references"]),
+        )
+
+    metrics.record_step(
+        agent=agent,
+        status=step["status"],
+        duration_seconds=step["duration_ms"] / 1000,
+        input_tokens=step["input_tokens"],
+        output_tokens=step["output_tokens"],
+        retries=step["retries"],
+        timed_out=step["timed_out"],
     )
+    event(
+        logger,
+        "agent_step",
+        f"{agent} finished with status {step['status']}",
+        agent=agent,
+        status=step["status"],
+        version_in=head.version,
+        version_out=updated.version,
+        duration_ms=step["duration_ms"],
+        tokens=step["input_tokens"] + step["output_tokens"],
+    )
+
+    return step, updated
 
 
 def build_graph(deps: OrchestratorDeps, checkpointer: Any = None) -> Any:
@@ -239,21 +329,22 @@ def build_graph(deps: OrchestratorDeps, checkpointer: Any = None) -> Any:
         return await _analyst("config_analyst", state)
 
     async def rank_node(state: InvestigationState) -> dict[str, Any]:
-        started = time.perf_counter()
-        head = await read_head(deps, state["investigation_id"])
-        result, ranking = await ranker.run(head, deps.agent_deps(), thresholds=deps.thresholds)
-        updated = await apply_with_rebase(deps, result.patch)
+        # ``ranking`` is captured from the closure rather than returned, because
+        # ``_run_and_apply`` is typed to return a step and a context - the shape every other
+        # node needs. Threading a second return value through it for one caller would make
+        # every other node carry an unused ``None``.
+        captured: dict[str, Any] = {}
+
+        async def run(context: InvestigationContext, agent_deps: AgentDeps) -> AgentResult:
+            result, ranking = await ranker.run(context, agent_deps, thresholds=deps.thresholds)
+            captured["ranking"] = ranking
+            return result
+
+        step, updated = await _run_and_apply(deps, state, agent=ranker.NAME, run=run)
+        ranking = captured["ranking"]
 
         return {
-            "steps": [
-                _step(
-                    result,
-                    agent=ranker.NAME,
-                    version_in=head.version,
-                    version_out=updated.version,
-                    started=started,
-                )
-            ],
+            "steps": [step],
             "context_version": updated.version,
             "root_cause_type": ranking.root_cause_type,
             "root_entity": ranking.root_entity,
@@ -285,32 +376,31 @@ def build_graph(deps: OrchestratorDeps, checkpointer: Any = None) -> Any:
         }
 
     async def write_node(state: InvestigationState) -> dict[str, Any]:
-        started = time.perf_counter()
-        head = await read_head(deps, state["investigation_id"])
+        captured: dict[str, Any] = {}
 
-        # Recomputed from the head rather than carried through the state. The report must
-        # describe the context as it finally stands, and recomputing keeps one source of
-        # truth for the conclusion instead of two that could disagree. Nothing writes
-        # between ranking and writing, so this agrees with what the graph routed on.
-        ranking = rank_hypotheses(
-            head,
-            deps.graph,
-            incident_start=deps.incident_start,
-            thresholds=deps.thresholds,
-        )
-        result, report = await writer.run(head, deps.agent_deps(), ranking)
-        updated = await apply_with_rebase(deps, result.patch)
+        async def run(context: InvestigationContext, agent_deps: AgentDeps) -> AgentResult:
+            # Recomputed from the head rather than carried through the state. The report
+            # must describe the context as it finally stands, and recomputing keeps one
+            # source of truth for the conclusion instead of two that could disagree.
+            # Nothing writes between ranking and writing, so this agrees with what the
+            # graph routed on.
+            ranking = rank_hypotheses(
+                context,
+                deps.graph,
+                incident_start=deps.incident_start,
+                thresholds=deps.thresholds,
+            )
+            result, report = await writer.run(context, agent_deps, ranking)
+            captured["ranking"] = ranking
+            captured["report"] = report
+            return result
+
+        step, updated = await _run_and_apply(deps, state, agent=writer.NAME, run=run)
+        ranking = captured["ranking"]
+        report = captured["report"]
 
         return {
-            "steps": [
-                _step(
-                    result,
-                    agent=writer.NAME,
-                    version_in=head.version,
-                    version_out=updated.version,
-                    started=started,
-                )
-            ],
+            "steps": [step],
             "context_version": updated.version,
             "status": updated.status.value,
             "root_cause_type": ranking.root_cause_type,

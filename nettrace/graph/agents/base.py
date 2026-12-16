@@ -20,6 +20,7 @@ worth seeing rather than an error to swallow.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 from collections.abc import Sequence
@@ -38,11 +39,26 @@ from nettrace.context.schemas import (
     EvidenceSource,
     InvestigationContext,
     Question,
+    evidence_id,
 )
 from nettrace.graph.agents.schemas import ProposedQuestion
 from nettrace.llm.base import Effort, LLMError, LLMProvider, LLMRequest, TokenUsage
-from nettrace.llm.structured_output import StructuredOutputError, complete_structured
+from nettrace.llm.structured_output import (
+    StructuredOutputError,
+    StructuredResult,
+    complete_structured,
+)
+from nettrace.runtime.retries import (
+    RetriesExhaustedError,
+    RetryPolicy,
+    RetryRecord,
+    with_retries,
+)
+from nettrace.runtime.semaphores import CapacityError, ConcurrencyLimits
+from nettrace.runtime.timeouts import Timeouts, WallClock
 from nettrace.simulator.topology import ancestors_of, descendants_of
+from nettrace.telemetry import metrics
+from nettrace.telemetry.tracing import llm_span
 from nettrace.tools.source import IncidentSource
 
 logger = logging.getLogger(__name__)
@@ -79,6 +95,20 @@ class AgentDeps:
     #: Per-agent handoff budget, so a cheap agent cannot spend an expensive one's share.
     handoff_budget: int = DEFAULT_HANDOFF_BUDGET
 
+    #: Per-operation timeouts. Defaults are module constants, so an agent constructed
+    #: without them is still bounded rather than unbounded.
+    timeouts: Timeouts = field(default_factory=Timeouts)
+    #: Shared concurrency limits. Four analysts calling a provider at once is the case these
+    #: exist for.
+    limits: ConcurrencyLimits = field(default_factory=ConcurrencyLimits)
+    retry_policy: RetryPolicy = field(default_factory=RetryPolicy)
+    #: What remains of the investigation's wall-clock budget, when one is being enforced.
+    clock: WallClock | None = None
+
+    def bounded(self, requested: float) -> float:
+        """Shrink *requested* to fit the investigation's remaining budget."""
+        return self.clock.bounded(requested) if self.clock is not None else requested
+
 
 @dataclass(frozen=True, slots=True)
 class AgentResult:
@@ -95,6 +125,11 @@ class AgentResult:
     #: True when the reply needed a repair attempt. An agent repaired routinely has a
     #: prompt problem.
     repaired: bool = False
+    #: Retry attempts the step needed. A step that routinely succeeds on its third try is
+    #: working and wasteful, which is invisible unless it is counted.
+    retries: int = 0
+    #: True when an operation inside the step exceeded its timeout.
+    timed_out: bool = False
 
     @property
     def succeeded(self) -> bool:
@@ -253,6 +288,19 @@ def render_view(view: HandoffView, *, collected: Sequence[Evidence] = ()) -> str
     return "\n".join(lines)
 
 
+@dataclass(frozen=True, slots=True)
+class ModelOutcome[T: BaseModel]:
+    """What one model call produced, and what it cost to get it."""
+
+    value: T | None
+    usage: TokenUsage
+    status: AgentStatus
+    detail: str | None = None
+    repaired: bool = False
+    retries: int = 0
+    timed_out: bool = False
+
+
 async def ask_model[T: BaseModel](
     deps: AgentDeps,
     *,
@@ -261,15 +309,22 @@ async def ask_model[T: BaseModel](
     prompt: str,
     schema: type[T],
     effort: Effort = Effort.HIGH,
-) -> tuple[T | None, TokenUsage, AgentStatus, str | None, bool]:
-    """Ask the model for a validated reply, absorbing the two failures a step can survive.
+) -> ModelOutcome[T]:
+    """Ask the model for a validated reply - bounded, limited, retried.
 
-    An agent step that fails must not abort the investigation. A missing log analyst makes a
-    report thinner and says so; a crashed investigation produces nothing at all.
+    Four protections wrap the call, each for a distinct failure:
 
-    Returns:
-        ``(value, usage, status, detail, repaired)`` where *value* is ``None`` unless the
-        status is ``OK``.
+    * a **concurrency slot**, so four analysts do not hit the provider at once;
+    * a **timeout**, so a hung call cannot consume the investigation's budget;
+    * **retries with jittered backoff**, for rate limits and transport failures;
+    * **one repair attempt**, for output that is nearly the right shape.
+
+    Invalid output is deliberately *not* retried by the outer policy. The repair attempt
+    already happened inside, and a model that misunderstood the task returns the same wrong
+    shape however many times it is asked.
+
+    A step that still fails must not abort the investigation: a missing log analyst makes a
+    report thinner and says so, while a crashed investigation produces nothing at all.
     """
     request = LLMRequest(
         system=system,
@@ -278,17 +333,96 @@ async def ask_model[T: BaseModel](
         agent=agent,
         effort=effort,
     )
+    tally = RetryRecord()
+
+    async def call() -> StructuredResult[T]:
+        async with deps.limits.llm.hold(), asyncio.timeout(deps.bounded(deps.timeouts.llm)):
+            with llm_span(agent, model=deps.provider.model, effort=effort.value):
+                return await complete_structured(deps.provider, request, schema)
 
     try:
-        result = await complete_structured(deps.provider, request, schema)
+        result = await with_retries(
+            call,
+            policy=deps.retry_policy,
+            record=tally,
+            description=f"{agent} model call",
+        )
     except StructuredOutputError as exc:
         logger.warning("%s produced invalid output twice: %s", agent, exc)
-        return None, exc.usage, AgentStatus.INVALID_OUTPUT, str(exc), True
-    except LLMError as exc:
+        return ModelOutcome(
+            value=None,
+            usage=exc.usage,
+            status=AgentStatus.INVALID_OUTPUT,
+            detail=str(exc),
+            repaired=True,
+            retries=tally.retries,
+        )
+    except CapacityError as exc:
+        logger.warning("%s could not get a provider slot: %s", agent, exc)
+        metrics.capacity_rejections_total.labels(resource=exc.resource).inc()
+        return ModelOutcome(
+            value=None,
+            usage=TokenUsage(),
+            status=AgentStatus.PROVIDER_ERROR,
+            detail=str(exc),
+            retries=tally.retries,
+        )
+    except TimeoutError as exc:
+        logger.warning("%s model call timed out", agent)
+        metrics.timeouts_total.labels(kind="llm_call").inc()
+        return ModelOutcome(
+            value=None,
+            usage=TokenUsage(),
+            status=AgentStatus.PROVIDER_ERROR,
+            detail=f"model call timed out: {exc}",
+            retries=tally.retries,
+            timed_out=True,
+        )
+    except (RetriesExhaustedError, LLMError) as exc:
         logger.warning("%s could not reach the provider: %s", agent, exc)
-        return None, TokenUsage(), AgentStatus.PROVIDER_ERROR, str(exc), False
+        return ModelOutcome(
+            value=None,
+            usage=TokenUsage(),
+            status=AgentStatus.PROVIDER_ERROR,
+            detail=str(exc),
+            retries=tally.retries,
+        )
 
-    return result.value, result.usage, AgentStatus.OK, None, result.repaired
+    return ModelOutcome(
+        value=result.value,
+        usage=result.usage,
+        status=AgentStatus.OK,
+        repaired=result.repaired,
+        retries=tally.retries,
+    )
+
+
+def missing_evidence(
+    *,
+    source: str,
+    entity: str,
+    observed_at: datetime,
+    reason: str,
+    produced_by: str,
+) -> Evidence:
+    """Evidence that a source could not be read.
+
+    A timed-out tool records this rather than nothing. An investigation that silently saw no
+    alarms because the alarm query hung would reach a confident conclusion from an absence it
+    never noticed - the same overconfidence the KPI gap detection exists to prevent, arriving
+    by a different route. Confidence is low because the only thing this establishes is its
+    own failure.
+    """
+    return Evidence(
+        id=evidence_id(EvidenceSource.DERIVED, f"{entity}:{source}:unavailable", observed_at),
+        source=EvidenceSource.DERIVED,
+        entity=entity,
+        observed_at=observed_at,
+        summary=f"{source} could not be read: {reason}",
+        payload_ref=f"unavailable:{source}",
+        confidence=0.5,
+        produced_by=produced_by,
+    )
 
 
 def empty_patch(

@@ -37,6 +37,11 @@ class StepRecord(TypedDict):
     #: Evidence identifiers the model cited that do not exist.
     phantom_references: list[str]
     repaired: bool
+    #: Retry attempts the step needed. A step that routinely succeeds on its third attempt
+    #: is working and wasteful, which is invisible unless it is counted.
+    retries: int
+    #: True when an operation inside the step exceeded its timeout.
+    timed_out: bool
     duration_ms: int
 
 
