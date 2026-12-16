@@ -26,7 +26,7 @@ import signal
 import socket
 import sys
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Final
@@ -34,6 +34,7 @@ from typing import Any, Final
 import pandas as pd
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.types import Command
+from prometheus_client import start_http_server
 
 from nettrace.config import get_settings
 from nettrace.context.versions import ContextService
@@ -54,8 +55,13 @@ from nettrace.runtime.queue import (
     heartbeat,
     take_approval,
 )
+from nettrace.runtime.semaphores import ConcurrencyLimits
+from nettrace.runtime.timeouts import InvestigationTimeoutError, Timeouts, WallClock
 from nettrace.simulator.topology import build_topology
 from nettrace.simulator.writers import read_truth
+from nettrace.telemetry import metrics
+from nettrace.telemetry.logging import configure_logging, event, investigation_context
+from nettrace.telemetry.tracing import configure_tracing, investigation_span, record_exception
 from nettrace.tools.source import FileIncidentSource
 
 logger = logging.getLogger("nettrace.worker")
@@ -100,6 +106,10 @@ class WorkerConfig:
     #: Stop after this many jobs. ``None`` runs forever; tests set it to one.
     max_jobs: int | None = None
     idle_poll_seconds: float = IDLE_POLL_SECONDS
+    timeouts: Timeouts = field(default_factory=Timeouts)
+    #: One set of limiters for the whole process. A chaos test constructs a tighter set and
+    #: observes the rejection; production leaves the defaults.
+    limits: ConcurrencyLimits = field(default_factory=ConcurrencyLimits)
 
 
 async def _record_steps(
@@ -130,9 +140,14 @@ async def _record_steps(
                     output_tokens=step["output_tokens"],
                     duration_ms=step["duration_ms"],
                     detail=step["detail"],
+                    # JSONB rather than columns: these are diagnostic signals whose set
+                    # grows as the system learns what is worth recording, and a migration
+                    # per signal would make adding one expensive enough to skip.
                     diagnostics={
                         "phantom_references": step["phantom_references"],
                         "repaired": step["repaired"],
+                        "retries": step["retries"],
+                        "timed_out": step["timed_out"],
                     },
                 )
             )
@@ -191,20 +206,64 @@ async def run_job(
     provider: LLMProvider,
     checkpointer: Any,
 ) -> JobStatus:
-    """Run one investigation to completion, a pause, or a failure.
+    """Run one investigation under a trace, a log context and the lifecycle gauges.
+
+    The telemetry lives in a wrapper rather than inside the run so that every exit path is
+    covered by the same ``finally`` - including the lease-lost path, which returns by raising
+    and would otherwise leave the active-investigations gauge permanently one too high. A
+    gauge that only decrements on the happy path drifts upwards until it is useless, and the
+    drift looks exactly like a load problem.
 
     Returns the status the job should finish in.
     """
+    metrics.active_investigations.inc()
+    with (
+        investigation_context(job.investigation_id),
+        investigation_span(job.investigation_id, scenario=job.investigation_id[:8]) as span,
+    ):
+        try:
+            status = await _run_investigation(job, config, provider, checkpointer)
+        except InvestigationTimeoutError as exc:
+            # A spent budget is a result, not a crash: the context holds every step that did
+            # complete, and the job records why it stopped.
+            record_exception(span, exc)
+            metrics.timeouts_total.labels(kind="investigation").inc()
+            logger.warning("%s", exc)
+            return JobStatus.FAILED
+        except Exception as exc:
+            record_exception(span, exc)
+            raise
+        else:
+            span.set_attribute("nettrace.final_status", status.value)
+            return status
+        finally:
+            metrics.active_investigations.dec()
+
+
+async def _run_investigation(
+    job: ClaimedJob,
+    config: WorkerConfig,
+    provider: LLMProvider,
+    checkpointer: Any,
+) -> JobStatus:
+    """Run one investigation to completion, a pause, or a failure."""
     async with session_scope() as session:
         investigation = await ContextService(session).get_head(job.investigation_id)
     incident_path = await _incident_path(job.investigation_id)
 
+    # The budget starts when the worker starts the run, not when the request arrived.
+    # Time spent queueing is a capacity problem, and charging it to the investigation would
+    # make a backlog look like a slow agent.
+    clock = WallClock(job.investigation_id, budget_seconds=config.timeouts.investigation)
     deps = OrchestratorDeps(
         session_factory=session_scope,
         source=FileIncidentSource(Path(incident_path)),
         provider=provider,
         graph=build_topology(),
         incident_start=_incident_start(incident_path),
+        timeouts=config.timeouts,
+        limits=config.limits,
+        clock=clock,
     )
     graph = build_graph(deps, checkpointer=checkpointer)
 
@@ -272,6 +331,23 @@ async def run_job(
         beating.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await beating
+
+
+async def _investigation_tokens(investigation_id: str) -> int:
+    """Total tokens this investigation has spent, read from its step records.
+
+    Measured rather than estimated. The step rows are what the evaluation reports from too,
+    so a cost figure on a dashboard and a cost figure in a report cannot disagree.
+    """
+    from sqlalchemy import func, select
+
+    async with session_scope() as session:
+        result = await session.execute(
+            select(
+                func.coalesce(func.sum(AgentStep.input_tokens + AgentStep.output_tokens), 0)
+            ).where(AgentStep.investigation_id == investigation_id)
+        )
+        return int(result.scalar_one())
 
 
 async def _incident_path(investigation_id: str) -> str:
@@ -345,8 +421,23 @@ async def work(config: WorkerConfig, stop: asyncio.Event) -> int:
             async with session_scope() as session:
                 await finish(session, claimed.id, status=status, error=error)
 
-            logger.info(
-                "worker %s finished job %s as %s", config.worker_id, claimed.id, status.value
+            # Awaiting approval is not terminal - the same investigation comes back when a
+            # human decides - so counting it as an outcome would double-count every
+            # investigation that needed one.
+            if status is not JobStatus.AWAITING_APPROVAL:
+                metrics.record_investigation_finished(
+                    outcome=status.value,
+                    total_tokens=await _investigation_tokens(claimed.investigation_id),
+                )
+
+            event(
+                logger,
+                "job_finished",
+                f"worker {config.worker_id} finished job {claimed.id} as {status.value}",
+                worker_id=config.worker_id,
+                job_id=str(claimed.id),
+                investigation_id=claimed.investigation_id,
+                status=status.value,
             )
             processed += 1
 
@@ -356,10 +447,18 @@ async def work(config: WorkerConfig, stop: asyncio.Event) -> int:
 async def main() -> None:
     """Entry point: configure logging, install signal handlers, work."""
     settings = get_settings()
-    logging.basicConfig(
-        level=settings.log_level,
-        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    configure_logging(level=settings.log_level, json_output=settings.log_json)
+    configure_tracing(
+        service_name=settings.otel_service_name,
+        endpoint=settings.otel_exporter_otlp_endpoint,
     )
+
+    # The worker has no HTTP framework, so this is a small server on a thread of its own
+    # rather than a route. It exists because the worker is where the work happens: agent
+    # latency, token usage, retries and timeouts are all recorded in this process and are
+    # not visible from the API's registry at all.
+    start_http_server(settings.worker_metrics_port, registry=metrics.REGISTRY)
+    logger.info("worker metrics on :%s/metrics", settings.worker_metrics_port)
 
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()

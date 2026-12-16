@@ -1,5 +1,9 @@
 # Loads any dashboard JSON dropped into docker/grafana/dashboards.
-# The NetTrace dashboard itself is built in milestone 4, once there are metrics to chart.
+#
+# Provisioned from a file in the repository rather than built in the UI, so the dashboard is
+# reviewable in a diff and survives the container being recreated. allowUiUpdates is on so a
+# panel can be tried out interactively - but an edit kept that way is lost on the next
+# restart unless it is exported back into this file.
 
 apiVersion: 1
 

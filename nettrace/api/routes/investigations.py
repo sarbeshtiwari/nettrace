@@ -42,6 +42,7 @@ from nettrace.context.versions import (
 from nettrace.db.models import AgentStep, Investigation, InvestigationStatus, JobStatus
 from nettrace.db.session import get_session, session_scope
 from nettrace.runtime import queue
+from nettrace.telemetry import metrics
 
 logger = logging.getLogger(__name__)
 
@@ -225,6 +226,10 @@ async def create_investigation(
         job = await queue.enqueue(session, investigation.id)
     except queue.QueueFullError as exc:
         await session.rollback()
+        # Counted here rather than inferred from HTTP status codes, because a 429 from a
+        # proxy's own rate limiter and a 429 from a full queue need different responses -
+        # one means slow down, the other means add workers.
+        metrics.requests_rejected_total.labels(reason="queue_full").inc()
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail=str(exc),

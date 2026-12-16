@@ -69,6 +69,11 @@ services:
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4317
       OTEL_SERVICE_NAME: nettrace-worker
+      WORKER_METRICS_PORT: "9100"
+    ports:
+      # Scraped separately from the API: the worker is where agent latency, tokens, retries
+      # and timeouts are recorded, and none of that is in the API's registry.
+      - "9100:9100"
     volumes:
       - ../nettrace/simulator/data:/app/nettrace/simulator/data
     depends_on:

@@ -1,8 +1,15 @@
 # Prometheus scrape configuration.
 #
-# The /metrics endpoint on the API is implemented in milestone 4. The scrape job is
-# configured now so the stack is complete; until then Prometheus reports this target as
-# down, which is accurate rather than misleading.
+# Both processes are scraped, because a Prometheus registry belongs to a process: the API
+# knows what it refused and how deep the queue is, and the worker knows everything an
+# investigation actually did. Scraping only one would leave half the dashboard empty.
+#
+# Each job carries a `component` label so the two can be told apart. Both processes define
+# every metric, so a gauge owned by one is exported as zero by the other - the dashboard
+# filters on the label rather than summing, which would average the real value with a zero.
+#
+# Scaling to several workers is a service-discovery problem, not an application one. Summing
+# the registries inside the application would mean inventing numbers.
 
 global:
   scrape_interval: 15s
@@ -19,3 +26,12 @@ scrape_configs:
     metrics_path: /metrics
     static_configs:
       - targets: ["api:8000"]
+        labels:
+          component: api
+
+  - job_name: nettrace-worker
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["worker:9100"]
+        labels:
+          component: worker

@@ -1,7 +1,6 @@
 """FastAPI application.
 
-Health and the investigation routes. The Prometheus endpoint arrives in milestone 4; adding
-a stub for it now would create an endpoint that answers without reporting anything.
+Health, the investigation routes and the Prometheus endpoint.
 """
 
 from __future__ import annotations
@@ -12,22 +11,25 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
-from nettrace.api.routes import health, investigations
+from nettrace.api.routes import health, investigations, metrics
 from nettrace.config import get_settings
 from nettrace.db.session import dispose_engine
+from nettrace.telemetry.logging import configure_logging
+from nettrace.telemetry.tracing import configure_tracing
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    """Configure logging on startup and release database connections on shutdown.
+    """Configure telemetry on startup and release database connections on shutdown.
 
     The engine is disposed explicitly: without it, a reload or redeploy leaves pooled
     connections open on the database until they time out.
     """
     settings = get_settings()
-    logging.basicConfig(
-        level=settings.log_level,
-        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    configure_logging(level=settings.log_level, json_output=settings.log_json)
+    configure_tracing(
+        service_name=settings.otel_service_name,
+        endpoint=settings.otel_exporter_otlp_endpoint,
     )
     logging.getLogger(__name__).info("nettrace api starting")
     try:
@@ -49,6 +51,7 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
     app.include_router(health.router)
+    app.include_router(metrics.router)
     app.include_router(investigations.router)
     return app
 
