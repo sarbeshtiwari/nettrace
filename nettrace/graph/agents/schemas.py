@@ -11,7 +11,7 @@ Two deliberate restrictions:
   by the deterministic collectors; the model's job is to say which of it matters and what it
   means. A model that could mint evidence could also invent it.
 * **Root-cause types are an enumeration.** Free-text causes cannot be scored against ground
-  truth, and the evaluation in milestone 5 compares labels, not sentences.
+  truth, and the evaluation harness compares labels, not sentences.
 """
 
 from __future__ import annotations

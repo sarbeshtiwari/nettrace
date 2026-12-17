@@ -279,7 +279,7 @@ mitigated by labelling it in all three places rather than by leaving it out.
 | Hypothesis generation | LLM-assisted | Built |
 | Root-cause scoring | Deterministic Python | Built |
 | Final explanation | LLM | Built |
-| Ground-truth evaluation | Python | Milestone 5 |
+| Ground-truth evaluation | Python | Built |
 
 The model is never used for sorting timestamps, averaging values, comparing configuration
 strings, computing thresholds, identifying duplicates, or anything involving a database
@@ -760,7 +760,9 @@ three rounds of seven agents each retrying twice, every one finishing just insid
 limit, is a perfectly healthy-looking investigation that took twenty minutes.
 
 The defaults nest - tool 20s < llm 120s < step 180s < investigation 900s - and a test asserts
-that ordering, because a layer that is not larger than what it contains never fires.
+that ordering, because a layer that is not larger than what it contains never fires. From milestone 5: the published numbers are fake-provider numbers, so they measure
+the deterministic machinery rather than a model; the dataset is 18 cases, which is a regression
+baseline rather than a statistically meaningful sample; and the ablation covers one mechanism.
 
 ### A timeout is a result, not only an error
 
@@ -955,11 +957,137 @@ termination and duplicate submissions are failure injection too, and they stay i
 
 ---
 
+## Milestone 5 - context quality evaluation
+
+### Grading is deterministic Python, with no model in the loop
+
+**Decision.** Compare labels to labels. No LLM-as-judge anywhere in the harness.
+
+**Why.** A judge model's mistakes correlate with the system's - both misread the same
+ambiguous evidence - so a judge inflates exactly the cases that most need catching. Worse, a
+score that moves when the judge is upgraded cannot be used to detect a regression in the thing
+being judged, which is the entire purpose of the harness. Comparing `bad_config_push` to
+`bad_config_push` is boring, reproducible and free.
+
+This is why `RootCauseType` exists as an enumeration and why hypotheses carry a
+`root_cause_type` field rather than only prose. A model asked for free text would write
+"configuration issue on the site", and grading that against `bad_config_push` could only be
+done by guessing - which is where a judge model would have become necessary.
+
+### Metric names say what is actually counted
+
+**Decision.** The coverage metric is called *entity coverage*, not *evidence recall*.
+
+**Why.** Ground truth lists the entities a fault involved. It does not list the evidence items
+a correct investigation should have found, and there is no way to derive that list - so there
+is no honest denominator for a recall figure over evidence. What can be measured is whether
+each relevant entity has any evidence in the final context, and that is what the name says.
+Inventing a denominator to make the metric sound stronger would be fabricating a measurement,
+which is the one thing this package exists not to do.
+
+### Safe and unsafe failures are never summed
+
+**Decision.** Abstaining on a real fault and naming the wrong cause are reported as separate
+counts. There is no single "accuracy" number that blends them.
+
+**Why.** Abstaining sends an engineer to read the evidence. Naming the wrong cause sends them
+to restart the wrong site. One percentage covering both would hide which happened, and would
+make a system that guesses confidently look better than one that admits uncertainty - exactly
+the incentive `no_actionable_root_cause` exists to resist.
+
+### Coverage is split into a cause side and an impact side
+
+**Decision.** Report coverage of {root entity + its ancestors} separately from coverage of
+everything else the fault touched, partitioned from the topology rather than from a list.
+
+**Why.** The harness's own first run reported 50% coverage on every `site_power_failure` seed,
+which reads as a serious gap. It was not: the site and all three of its cells were covered, and
+the two *neighbouring* sites - where traffic shifted - were not. Those neighbours cannot be the
+cause of a power failure at the site, and triage's own rule is to include an entity only if
+evidence about it could change the conclusion. Widening the scope to make the number look
+better would have cost tokens on entities that cannot be the answer.
+
+So the blend was the problem, not the investigation. Causation in this topology runs downwards,
+so only the root and the chain above it could *be* the cause: a gap there means the answer was
+never collectable, and has no excuse. A gap on the impact side means the blast radius was not
+fully assessed - a thinner report, not a wrong one, and partly deliberate given the downstream
+scope cap.
+
+**Measured.** Cause-side coverage is 100% across all 18 cases; impact-side is 82%.
+
+### The evaluation found a real scope gap, which is the point of having one
+
+Triage scoped the alarmed entity plus its *ancestors* and its descendants, but never its
+**siblings** - the other children of its parent. On `bad_config_push-42` the configuration push
+hit `site:BLR-004`, the investigation concluded correctly, and `cell:BLR-0041` and
+`cell:BLR-0043` were never examined. Those two cells are the only evidence that distinguishes a
+site-wide fault from a problem with the one cell that alarmed.
+
+The right answer reached without the evidence that would have ruled out the alternative is
+precisely what an accuracy figure cannot see and a coverage figure can. `siblings_of` was added
+to the topology and the sibling set to triage's candidate scope; coverage on that case went
+from 50% to 100% and its confidence from 0.788 to 0.895, because the sibling cells now
+corroborate a site-wide cause.
+
+### Cost is measured from the step records, not estimated
+
+The harness persists the graph's step records itself, then reads cost back out of the table.
+That is a deliberate detour - the figures are already in memory - and it keeps one definition
+of "tokens this investigation spent", shared with milestone 4's metrics and the API's event
+stream. Two definitions would eventually disagree, and the report would not say which it used.
+
+### Every report states what produced it
+
+Provider, model, dataset size, seeds, commit, timestamp. A dirty working tree is reported as
+such, because numbers produced from uncommitted code cannot be reproduced from the commit.
+
+Fake-provider runs carry a prominent warning. The fake recognises evidence signatures rather
+than reasoning, so its scores measure the context fabric, the handoff ranking and the scorer -
+a regression baseline, not a model's accuracy. Presenting the two kinds of run in one
+unlabelled table would be the most misleading thing this package could do, so the label is
+generated from the provider rather than written by hand.
+
+### Failed cases stay in the denominator
+
+A case that cannot be investigated is recorded with its error and counted as a failure in every
+table. Dropping it would report accuracy over the subset that happened to work - which rises as
+the system gets less reliable.
+
+### Ground-truth isolation is enforced by a test, not by discipline
+
+If anything an agent can reach opened `truth.json`, every figure in `eval/results.md` would be
+meaningless and nothing about the system's behaviour would look wrong - the answers would
+simply be better. So a test tokenizes every module under `graph/`, `tools/`, `context/`,
+`llm/` and `api/` and fails if ground truth appears in *code* there.
+
+Tokenizing rather than matching lines matters: the first version skipped lines starting with a
+quote and immediately produced a false positive on a docstring continuation. A guard that cries
+wolf gets switched off. Two further tests demonstrate that the guard actually fires on a module
+importing `read_truth`, and does not fire on prose mentioning ground truth - a guard whose
+detection has never been shown is indistinguishable from one that matches nothing.
+
+The two legitimate crossings are the trigger alarm id and the incident start, both consumed by
+the worker. A real operator's investigation also begins from a specific alarm at a known time;
+what they do not get is the answer.
+
+### The ablation tests a claim rather than a parameter
+
+Running the dataset at handoff budgets of 4000, 1500 and 600 tokens tests the handoff ranking's
+actual claim: that when a view cannot carry everything, what it keeps is what matters.
+
+**Measured.** 18/18 correct at every budget, with mean confidence falling from 0.863 to 0.819
+only at 600. The honest reading is narrow: the budget limits what an agent is *shown*, not what
+the investigation *collects*, so this shows the ranking preserves the decisive evidence under
+pressure - and, because the fake provider replies to evidence signatures, it shows that for
+signature preservation specifically. A real model shown less context may degrade in ways a
+signature matcher does not. That ablation needs `--provider anthropic` and has not been run.
+
+---
+
 ## Known limitations
 
 Carried in the README under *Known limitations* and kept in sync with it. The short version:
-there are no evaluation numbers yet, all sites share one metro prefix, and site adjacency is a
-ring. From milestone 2: handoff token counts are estimated rather than measured, compaction
+all sites share one metro prefix, and site adjacency is a ring. From milestone 2: handoff token counts are estimated rather than measured, compaction
 grows stored context in exchange for prompt space, and replay recomputes the head from genesis
 on every read. From milestone 3: the fake investigator recognises evidence signatures rather
 than reasoning, so its accuracy says nothing about a real model's, and the event stream polls.
@@ -967,4 +1095,6 @@ From milestone 4: each process keeps its own metrics registry, so scaling past o
 service discovery rather than application-side aggregation; the wall-clock budget is checked
 between steps, so a single step can overrun it by up to its own timeout; and there are no
 Prometheus alerting rules - the dashboard shows the signals an alert would fire on, but nothing
-fires.
+fires. From milestone 5: the published numbers are fake-provider numbers, so they measure
+the deterministic machinery rather than a model; the dataset is 18 cases, which is a regression
+baseline rather than a statistically meaningful sample; and the ablation covers one mechanism.

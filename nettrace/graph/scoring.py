@@ -85,7 +85,8 @@ class ScoringThresholds:
     """When a ranking is strong enough to act on.
 
     Configurable because the right values are an empirical question, answered against the
-    golden dataset in milestone 5 rather than asserted here.
+    golden dataset rather than asserted here. The defaults below are what 18/18 of that
+    dataset currently concludes correctly on, which is evidence rather than proof.
     """
 
     #: Below this, the investigation concludes ``no_actionable_root_cause`` however the
@@ -147,7 +148,7 @@ class Ranking:
         return self.root_cause_type != NO_ACTIONABLE_ROOT_CAUSE
 
     def top(self, count: int = 3) -> tuple[ScoreBreakdown, ...]:
-        """The strongest *count* hypotheses, for top-N accuracy in milestone 5."""
+        """The strongest *count* hypotheses, for the harness's top-three metric."""
         return self.breakdowns[:count]
 
 

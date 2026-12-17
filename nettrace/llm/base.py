@@ -96,7 +96,7 @@ class TokenUsage:
     """What one call consumed.
 
     Tracked per call rather than estimated, because the project's token budget is enforced
-    against real numbers and milestone 5 reports tokens per investigation as a measured
+    against real numbers and the evaluation harness reports tokens per investigation as a measured
     figure.
     """
 

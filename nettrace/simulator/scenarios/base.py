@@ -28,14 +28,17 @@ SampleKey = tuple[str, Metric, datetime]
 class GroundTruth:
     """What actually happened, withheld from the agents.
 
-    Written to ``truth.json`` and read only by the evaluation harness in milestone 5.
+    Written to ``truth.json`` and read only by the evaluation harness, which a test
+    enforces: ``tests/unit/test_ground_truth_isolation.py`` fails if ground truth appears
+    in any module an agent can reach.
     """
 
     root_cause_type: str
     root_entity: str | None
     incident_start: datetime
-    #: Entities genuinely involved in the fault. Milestone 5's evidence-recall metric
-    #: measures how much evidence about these entities reached the final context.
+    #: Entities genuinely involved in the fault. The harness measures what share of these
+    #: have evidence in the final context, split by whether each one could have been the
+    #: cause or was only affected by it.
     relevant_entities: tuple[str, ...]
     #: The alarm that triggers the investigation. This is harness input, not a hint: a real
     #: operator's investigation also begins from a specific alarm.

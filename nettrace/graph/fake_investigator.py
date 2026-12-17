@@ -16,7 +16,7 @@ agents but is not the provider. That keeps ``llm/`` free of any dependency on ``
 
 Its limits are real and worth stating: it recognises signatures rather than reasoning, so it
 would be defeated by a scenario it has no rule for, and its accuracy says nothing about how a
-real model would perform. Milestone 5 reports fake-provider and real-provider numbers
+real model would perform. The evaluation harness reports fake-provider and real-provider numbers
 separately for that reason.
 """
 

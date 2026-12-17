@@ -51,7 +51,7 @@ def normalize_logs(
         min_level: When given, informational chatter below this level is skipped. Most log
             lines in a healthy network say nothing about the incident, and normalizing all
             of them would spend the context budget on noise - which is precisely what the
-            context-precision metric in milestone 5 measures.
+            context-precision metric in the evaluation harness measures.
     """
     ranking = {LogLevel.ERROR: 3, LogLevel.WARN: 2, LogLevel.INFO: 1}
     threshold = ranking[min_level] if min_level is not None else 0

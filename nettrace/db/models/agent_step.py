@@ -7,8 +7,8 @@ analyst's findings is overclaiming, so the absence has to be recorded somewhere 
 
 It also serves three consumers the context fabric cannot: the Server-Sent Events stream
 reads new rows to tell a client what is happening, milestone 4's metrics aggregate latency
-and token usage from them, and milestone 5's evaluation reports tokens per investigation
-from measured figures rather than estimates.
+and token usage from them, and the evaluation harness reports tokens per investigation from
+these rows rather than from estimates.
 """
 
 from __future__ import annotations

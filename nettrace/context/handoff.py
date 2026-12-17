@@ -3,7 +3,7 @@
 An agent must not be handed the whole investigation. By the time four analysts have run,
 the context holds more evidence than fits in a sensible prompt, and most of it is irrelevant
 to any one task. Sending all of it costs tokens, dilutes attention and - measurably, in
-milestone 5's context-precision metric - makes the investigation worse.
+the harness's context-precision metric - makes the investigation worse.
 
 So each task gets a view: evidence ranked for *this* task, trimmed to *this* agent's budget.
 
@@ -220,7 +220,7 @@ def rank_evidence(
     """Score and order every piece of evidence for *request*, best first.
 
     Ties break on evidence identifier so the ordering is stable: an unstable ranking would
-    make handoff-loss measurements in milestone 5 irreproducible.
+    make the handoff-budget ablation irreproducible.
     """
     scope = frozenset(context.scope_entities)
     recency = _recency_scores(context)
