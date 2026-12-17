@@ -90,16 +90,19 @@ async def _run(arguments: argparse.Namespace) -> int:
             )
 
     duration = time.perf_counter() - started
+    destination = Path(arguments.out)
     metadata = build_metadata(
         provider=arguments.provider,
         model=provider.model,
         scenarios=len(scenarios),
         seeds=seeds,
         duration_seconds=duration,
+        # The report's own directory is dirty by definition once a report has been written
+        # to it, so it does not count as uncommitted code.
+        ignoring=destination.parent.as_posix(),
     )
 
     report = render(metadata, results)
-    destination = Path(arguments.out)
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text(report, encoding="utf-8")
 
@@ -148,7 +151,7 @@ async def _ablate(arguments: argparse.Namespace) -> int:
         variants,
         provider=arguments.provider,
         model=provider.model,
-        commit=current_commit(),
+        commit=current_commit(ignoring=Path(arguments.out).parent.as_posix()),
     )
     destination = Path(arguments.out)
     destination.parent.mkdir(parents=True, exist_ok=True)

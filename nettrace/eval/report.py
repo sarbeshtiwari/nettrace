@@ -46,11 +46,17 @@ class RunMetadata:
         return self.provider == "fake"
 
 
-def current_commit() -> str:
+def current_commit(*, ignoring: str = "") -> str:
     """The commit the run was made from, or a marker when it cannot be determined.
 
     A report that cannot name its commit says so. Guessing, or omitting the line, would let a
     result be attributed to code it was not produced by.
+
+    A dirty tree is reported, because numbers produced from uncommitted code cannot be
+    reproduced from the commit alone. *ignoring* excludes one path prefix from that check -
+    the report's own output directory, which is dirty by definition once a report has been
+    written there. Without the exclusion the warning appears on every report ever generated,
+    and a warning that is always on is one nobody reads.
     """
     try:
         result = subprocess.run(
@@ -75,9 +81,12 @@ def current_commit() -> str:
     except (subprocess.SubprocessError, OSError):
         return commit
 
-    # A dirty tree matters: the numbers came from code that is not in any commit, so nobody
-    # can reproduce them from the commit alone.
-    return f"{commit} (uncommitted changes present)" if dirty.stdout.strip() else commit
+    changed = [
+        line
+        for line in dirty.stdout.splitlines()
+        if line.strip() and not (ignoring and line[3:].strip().startswith(ignoring))
+    ]
+    return f"{commit} (uncommitted changes present)" if changed else commit
 
 
 def _tick(value: bool) -> str:
@@ -350,6 +359,7 @@ def build_metadata(
     scenarios: int,
     seeds: tuple[int, ...],
     duration_seconds: float,
+    ignoring: str = "",
 ) -> RunMetadata:
     """Collect the provenance for a finished run."""
     return RunMetadata(
@@ -357,7 +367,7 @@ def build_metadata(
         model=model,
         scenarios=scenarios,
         seeds=seeds,
-        commit=current_commit(),
+        commit=current_commit(ignoring=ignoring),
         finished_at=datetime.now(UTC),
         duration_seconds=duration_seconds,
     )
