@@ -14,7 +14,7 @@ COMPOSE := docker compose -f docker/docker-compose.yml
 SEED    ?= 42
 
 .DEFAULT_GOAL := help
-.PHONY: help venv install lint fmt fmt-check typecheck test test-unit incident scenarios \
+.PHONY: help venv install lint fmt fmt-check typecheck test test-unit incident scenarios         eval eval-ablate \
         up down logs migrate revision psql api worker worker-stop worker-start clean
 
 help: ## Show available commands
@@ -54,6 +54,13 @@ incident: ## Generate one incident: make incident SCENARIO=<name> SEED=<n>
 
 scenarios: ## List available scenarios
 	$(PY) -m nettrace.simulator.cli list
+
+# --- evaluation -----------------------------------------------------------
+eval: ## Investigate the golden dataset and write eval/results.md
+	$(PY) -m nettrace.eval run $(ARGS)
+
+eval-ablate: ## Compare handoff budgets and write eval/ablations.md
+	$(PY) -m nettrace.eval ablate $(ARGS)
 
 # --- context fabric -------------------------------------------------------
 context-demo: ## Build a worked investigation and walk its version history

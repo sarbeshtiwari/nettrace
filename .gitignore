@@ -23,6 +23,9 @@ htmlcov/
 
 # Generated incident data: reproducible from (scenario, seed), so it is never committed.
 nettrace/simulator/data/incidents/
+# The evaluation harness generates its own dataset in a separate directory, for the same
+# reason and so an evaluation run cannot overwrite an incident somebody is inspecting.
+nettrace/simulator/data/eval/
 
 # Editors / OS
 .vscode/
