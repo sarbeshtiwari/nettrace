@@ -11,10 +11,9 @@ every conclusion traces back to evidence.
 
 ## Project status
 
-NetTrace is built milestone by milestone. **Milestones 1-4 are complete; milestone 5 has
-not been started.** This README documents what exists and marks what does not, because a
-README that describes planned features in the present tense is a bug report waiting to
-happen.
+NetTrace is built milestone by milestone. **All five milestones are complete.** This README
+documents what exists and marks what does not, because a README that describes planned
+features in the present tense is a bug report waiting to happen.
 
 | # | Milestone | Status |
 |---|---|---|
@@ -22,7 +21,7 @@ happen.
 | 2 | Versioned investigation context fabric | **Complete** |
 | 3 | Agents, worker and API | **Complete** |
 | 4 | Reliability and observability | **Complete** |
-| 5 | Context quality evaluation | Not started |
+| 5 | Context quality evaluation | **Complete** |
 
 What that means concretely today:
 
@@ -41,8 +40,9 @@ What that means concretely today:
   acquire, Prometheus metrics from both the API and the worker, OpenTelemetry traces to
   Jaeger, and structured JSON logs carrying the trace id. A hanging tool leaves a recorded
   gap rather than a hung investigation.
-- **No evaluation numbers yet.** `eval/results.md` does not exist, and no accuracy figure
-  appears anywhere in this repository until a real run produces one. That is milestone 5.
+- **Investigations are graded against ground truth.** An 18-case golden dataset, scored by
+  deterministic Python with no model in the loop, reported in `eval/results.md` with the
+  provider, model and commit that produced it. Every figure there came from a real run.
 
 ---
 
@@ -93,7 +93,7 @@ and `GET /investigations/{id}/context` carries the conclusion:
 
 ```text
 conclusion: bad_config_push at site:BLR-004
-evidence 32, budget left 190077
+evidence 36, budget left 189571
 ```
 
 which matches `truth.json`. Approving it resumes the graph from its checkpoint:
@@ -106,18 +106,18 @@ curl -X POST localhost:8000/investigations/{id}/approve   -H 'Content-Type: appl
 
 | Scenario | Concluded | Confidence | |
 |---|---|---|---|
-| `bad_config_push` | `bad_config_push` at `site:BLR-004` | 0.788 | correct |
-| `link_flapping` | `link_flapping` at `link:LINK-002` | 0.883 | correct |
+| `bad_config_push` | `bad_config_push` at `site:BLR-004` | 0.895 | correct |
+| `link_flapping` | `link_flapping` at `link:LINK-002` | 0.870 | correct |
 | `site_power_failure` | `site_power_failure` at `site:BLR-004` | 0.865 | correct |
-| `capacity_overload` | `capacity_overload` at `cell:BLR-0041` | 0.806 | correct |
+| `capacity_overload` | `capacity_overload` at `cell:BLR-0041` | 0.793 | correct |
 | `expired_certificate` | `expired_certificate` at `core:CORE-03` | 0.898 | correct |
 | `noise_only` | `no_actionable_root_cause` | 0.000 | correct |
 
-Measured at seed 42 with the deterministic fake provider. **This is not an accuracy claim
+Taken from `eval/results.md` at seed 42 on the deterministic fake provider. **This is not an accuracy claim
 about a language model** - the fake recognises evidence signatures and says nothing about how
 a real model performs. It is a regression baseline: a change to the context fabric, the
-handoff ranking or the scorer shows up here as a changed outcome. Milestone 5 reports
-fake-provider and real-provider numbers separately.
+handoff ranking or the scorer shows up here as a changed outcome. The evaluation harness
+reports fake-provider and real-provider numbers separately, and labels which it ran.
 
 ### What the incident actually contains
 
@@ -183,11 +183,35 @@ curl -s 'http://localhost:9090/api/v1/targets?state=active' | jq -r '
 The Grafana dashboard is provisioned from `docker/grafana/dashboards/nettrace.json` and
 appears under the **NetTrace** folder at <http://localhost:3000> on first start.
 
-### Not yet available
+### Evaluation, from a real run
 
-- **Evaluation results table** — milestone 5. `eval/results.md` does not exist, and no
-  accuracy numbers are quoted anywhere in this repository until it is produced by a real
-  run.
+```bash
+make eval            # investigate the golden dataset, write eval/results.md
+make eval-ablate     # compare handoff budgets, write eval/ablations.md
+```
+
+On the deterministic fake provider, at commit `4c36bc1`, 18 cases (6 scenarios x seeds
+42/7/101):
+
+| Measure | Result |
+|---|---|
+| Cause **and** entity correct | 18/18 |
+| Wrong cause asserted | 0 |
+| Missed real faults | 0 |
+| Cause-side context coverage | 100% |
+| Impact-side context coverage | 82% |
+| Mean tokens per investigation | 13,446 |
+
+**These are not model-accuracy numbers.** The fake provider recognises evidence signatures
+rather than reasoning, so this is a regression baseline for the context fabric, the handoff
+ranking and the deterministic scorer. A claim about a language model needs
+`make eval ARGS="--provider anthropic"`, which has not been run. The full report in
+`eval/results.md` says so itself, generated from the provider rather than written by hand.
+
+The two coverage figures are separate on purpose. Cause-side coverage is the root entity and
+the chain above it — the entities that could *be* the cause — and a gap there means the answer
+was never collectable. Impact-side coverage is the blast radius, where a deliberately bounded
+scope shows up as less than 100%.
 
 ---
 
@@ -357,7 +381,7 @@ KPIs are long format rather than wide because cells, sites, links and cores repo
 metric sets; a wide layout would be mostly empty columns.
 
 `truth.json` holds the root cause type, root entity and incident start, plus
-`relevant_entities` for milestone 5's evidence-recall metric and `trigger_alarm_id` so the
+`relevant_entities` for the harness's entity-coverage metric and `trigger_alarm_id` so the
 demo harness knows which alarm to open an investigation from. It is read by the evaluation
 harness, never by an agent.
 
@@ -573,6 +597,31 @@ make down          # stop (keeps the postgres volume)
 Requires Python 3.12, Docker and GNU Make. On Windows, `make` is available via
 `winget install ezwinports.make`.
 
+### How the evaluation works
+
+| Question | Measured by | Why it is separate |
+|---|---|---|
+| Did it name the right cause and entity? | Label comparison against `truth.json` | Both, because "a bad push somewhere" is not actionable |
+| Did it hold the answer at all? | Truth present in the top three ranked hypotheses | A truth ranked second is a ranking problem; a truth absent is an evidence problem |
+| Did it abstain when it should have? | Correct abstentions on `noise_only` | A system rewarded for always naming something would learn to guess |
+| Did it abstain when it should not have? | Missed real faults | A **safe** failure — never summed with the unsafe one |
+| Did it name a cause that is not the truth? | Wrong cause asserted | The **unsafe** failure |
+| Could the answer have been found? | Cause-side entity coverage | Distinguishes bad reasoning from missing evidence |
+| Was the impact assessed? | Impact-side entity coverage | A gap here is a thinner report, not a wrong one |
+| Did it cite things that exist? | Dangling citations, phantom references | Must be zero; a non-zero value is a bug, not a score |
+| What did it cost? | Tokens, steps, versions, retries, from the step table | Right-but-five-times-the-budget is not a success |
+
+Grading has **no model in it**. A judge model's mistakes correlate with the system's — both
+misread the same ambiguous evidence — so it would inflate exactly the cases worth catching,
+and a score that moves when the judge is upgraded cannot detect a regression in what is being
+judged.
+
+Ground truth never reaches an agent, and that is enforced by a test rather than by care:
+`tests/unit/test_ground_truth_isolation.py` tokenizes every module an agent can reach and
+fails if `truth.json` appears in code there. Two further tests prove the guard fires on a real
+leak and stays quiet on prose, because a guard whose detection has never been demonstrated is
+indistinguishable from one that matches nothing.
+
 ### Reliability and observability in one page
 
 | Concern | Mechanism | Where |
@@ -618,8 +667,15 @@ Debugging never requires asking a model what happened.
 
 ## Known limitations
 
-- **No evaluation numbers.** Milestone 5. `eval/results.md` does not exist, and the
-  six-for-six table above is a fake-provider regression baseline, not a model accuracy claim.
+- **The published numbers are fake-provider numbers.** They measure the deterministic
+  machinery, not a language model. No real-provider run has been made, so no claim about
+  model accuracy appears anywhere in this repository.
+- **The dataset is 18 cases.** Enough to catch a regression, not enough to be a
+  statistically meaningful accuracy estimate — and the scenarios are the six this simulator
+  knows how to generate, so it cannot say anything about a fault it has never seen.
+- **The ablation covers one mechanism.** The handoff budget, because that is the lever the
+  handoff ranking exists to serve. Compaction, the scoring weights and the round cap are
+  argued for in prose and not yet measured.
 - **The fake investigator recognises signatures rather than reasoning.** It would be defeated
   by a scenario it has no rule for, and says nothing about how a real model performs.
 - **The event stream polls.** Up to one second of latency per step and one query per
