@@ -12,6 +12,11 @@ blast radius is worth investigating in full, and what the alarm does not tell us
 The upstream chain matters more than the downstream set. A cell alarm's cause is rarely the
 cell - it is the site, the link, or the core above it - so the scope always includes the
 ancestors even when nothing upstream has alarmed.
+
+The scope also includes the subject's *peers* - the other children of its parent - because
+that is the only comparison that separates a parent-wide fault from a single-child one. An
+investigation that never looks at the sibling cells can reach the right answer about a site
+without ever holding the evidence that rules out the cell.
 """
 
 from __future__ import annotations
@@ -42,7 +47,7 @@ from nettrace.graph.agents.base import (
 )
 from nettrace.graph.agents.schemas import TriageOutput
 from nettrace.llm.base import TokenUsage
-from nettrace.simulator.topology import ancestors_of, descendants_of
+from nettrace.simulator.topology import ancestors_of, descendants_of, siblings_of
 from nettrace.tools import alarms as alarm_tools
 
 NAME: Final = "triage"
@@ -54,6 +59,10 @@ _ALARM_WINDOW: Final = timedelta(minutes=45)
 #: Cap on downstream entities pulled into scope. A core node reaches almost the whole
 #: network, and putting 90 entities in scope would make every later handoff useless.
 _MAX_DOWNSTREAM: Final = 12
+
+#: Cap on peer entities. A cell has two peers and a site has one, so this only binds for a
+#: link, whose peers are the other links on its core and are rarely decisive.
+_MAX_SIBLINGS: Final = 4
 
 SYSTEM: Final = """You are the triage agent in a network incident investigation.
 
@@ -114,11 +123,26 @@ async def _collect(context: InvestigationContext, deps: AgentDeps) -> tuple[list
 
 
 def _candidate_scope(subject: str, deps: AgentDeps) -> list[str]:
-    """The topology-derived scope, before the model narrows or widens it."""
+    """The topology-derived scope, before the model narrows or widens it.
+
+    Three directions, and each answers a different question:
+
+    * **Upstream** - where the cause usually is. A cell alarm is rarely the cell's fault.
+    * **Downstream** - the blast radius, which is what makes an incident urgent.
+    * **Sideways** - whether the peers sharing this entity's parent degraded too. This is
+      the only direction that distinguishes a parent-wide fault from a single-child one:
+      three cells failing together points at the site, one failing alone points at the cell.
+
+    The sideways direction was missing until the evaluation harness measured it. A
+    configuration push at a site concluded correctly while the site's other two cells were
+    never examined - the right answer reached without the evidence that would have
+    distinguished it from a cell-specific fault.
+    """
     if subject not in deps.graph:
         return [subject]
     downstream = descendants_of(deps.graph, subject)[:_MAX_DOWNSTREAM]
-    return [subject, *ancestors_of(deps.graph, subject), *downstream]
+    siblings = siblings_of(deps.graph, subject)[:_MAX_SIBLINGS]
+    return [subject, *ancestors_of(deps.graph, subject), *siblings, *downstream]
 
 
 async def run(context: InvestigationContext, deps: AgentDeps) -> AgentResult:

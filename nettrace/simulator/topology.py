@@ -198,6 +198,30 @@ def parent_of(graph: nx.DiGraph, entity: str) -> str | None:
     return next(_related(graph, entity, upstream, incoming=True))
 
 
+def siblings_of(graph: nx.DiGraph, entity: str) -> list[str]:
+    """Entities sharing a parent with *entity*, excluding it, sorted.
+
+    The question an engineer asks first about a cell alarm: did the other cells on this site
+    degrade too? Two cells failing together points at the site; one failing alone points at
+    the cell. Nothing upstream or downstream of the alarmed entity answers that - only its
+    peers do.
+
+    Returns an empty list for a core node, which has no parent and therefore no peers.
+
+    Raises:
+        KeyError: If *entity* is not in the graph.
+    """
+    parent = parent_of(graph, entity)
+    if parent is None:
+        return []
+    hierarchy = (Relation.CARRIES, Relation.SERVES, Relation.HOSTS)
+    found: set[str] = set()
+    for relation in hierarchy:
+        found.update(_related(graph, parent, relation, incoming=False))
+    found.discard(entity)
+    return sorted(found)
+
+
 def ancestors_of(graph: nx.DiGraph, entity: str) -> list[str]:
     """Upstream chain from *entity* to its core, nearest first."""
     chain: list[str] = []
